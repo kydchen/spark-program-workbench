@@ -17,10 +17,19 @@ window.addEventListener('pageshow',()=>clientSignal('open'));
 window.addEventListener('pagehide',()=>{const body=new Blob([JSON.stringify({client_id:pageClientId})],{type:'application/json'});if(!navigator.sendBeacon('/api/client/close',body))clientSignal('close')});
 setInterval(()=>clientSignal('heartbeat'),15000);
 // Reviews, ballots and signed drafts use different parts of the session.
+function sameSessionIdentity(previous,next){
+  const member=session=>(session?.forum_username||'').trim().replace(/^@/,'').toLowerCase();
+  return previous?.username===next?.username&&member(previous)===member(next)&&
+    previous?.draft_identity?.account===next?.draft_identity?.account;
+}
+function captureReadSession(){
+  const session=state?.session;
+  const identity={username:session?.username,forum_username:session?.forum_username,
+                  draft_identity:{account:session?.draft_identity?.account}};
+  return ()=>session===state?.session&&sameSessionIdentity(identity,session);
+}
 function checkSessionIdentity(previous,next,path){
-  const member=session=>(session.forum_username||'').trim().replace(/^@/,'').toLowerCase();
-  if(!previous?.username||previous.username!==next?.username||member(previous)!==member(next)||
-     previous.draft_identity?.account!==next.draft_identity?.account){
+  if(!previous?.username||!sameSessionIdentity(previous,next)){
     const message=path==='/api/drafts/edit'?'登录身份已变化，修改仍在编辑器中。请先保留正文，再重新登录。':
       '登录身份已变化，已停止操作。请先复制未提交的内容，再刷新页面核对账号。';
     throw Object.assign(new Error(message),{sessionChanged:true});
@@ -51,7 +60,7 @@ function toast(value,bad=false){const el=$("#toast");el.hidden=false;el.textCont
 function tag(s){return `<span class="tag ${esc(s)}">${esc(s||"unknown")}</span>`}
 function empty(text){return `<div class="empty">${esc(text)}</div>`}
 const titles={overview:["WORKBENCH","工作台总览"],tasks:["TASKS","任务管理"],board:["NERVOUS TALK","项目看板"],timeline:["PROJECT HISTORY","项目时间线"],templates:["REPLY SYSTEM","回复模板"],draft:["AI ASSISTANT","AI 起草"],review:["COMMITTEE REVIEW","审阅队列"],links:["RESOURCES","常用链接"],knowledge:["KNOWLEDGE BASE","知识库"],meetings:["COMMITTEE","会议纪要"],"meeting-items":["COMMITTEE QUEUE","上会项目"],notion:["AUTOMATION","Notion 同步"],audit:["SECURITY","审计记录"],settings:["CONFIGURATION","设置"]};
-function switchView(name){if(isGuest()&&!guestViews.has(name))return false;const current=$('.view.active');if(current?.id==='view-review'&&name!=='review'&&!mayLeaveReview())return false;if(current?.id!=='view-'+name)viewRevision++;$$('.nav-item').forEach(x=>x.classList.toggle('active',x.dataset.view===name));$$('.view').forEach(x=>x.classList.toggle('active',x.id===`view-${name}`));$("#sectionEyebrow").textContent=titles[name][0];$("#sectionTitle").textContent=titles[name][1];if(['tasks','meetings','review'].includes(name)&&!isGuest())refreshRecords(name);if(name==='overview')globalThis.CommitteeTasks?.refresh();else globalThis.CommitteeTasks?.leave();if(name==='audit')loadAudit();if(name==='meeting-items'){renderMeetingItems();loadForumWeekly();loadMeetingItems()}if(name==='draft')loadOpinionDraftWeeks().catch(()=>{});if(name==='templates')loadLiaisonCorpus();if(name==='knowledge')ensureKbChunks();if(name==='notion'&&!state.notion_overview)loadNotionOverview();return true}
+function switchView(name,{snapshot=false}={}){if(isGuest()&&!guestViews.has(name))return false;const current=$('.view.active');if(current?.id==='view-review'&&name!=='review'&&!mayLeaveReview())return false;if(current?.id!=='view-'+name)viewRevision++;$$('.nav-item').forEach(x=>x.classList.toggle('active',x.dataset.view===name));$$('.view').forEach(x=>x.classList.toggle('active',x.id===`view-${name}`));$("#sectionEyebrow").textContent=titles[name][0];$("#sectionTitle").textContent=titles[name][1];if(!snapshot&&['tasks','meetings','review'].includes(name)&&!isGuest())refreshRecords(name);if(name==='overview')globalThis.CommitteeTasks?.refresh();else globalThis.CommitteeTasks?.leave();if(name==='audit')loadAudit();if(name==='meeting-items'){renderMeetingItems();if(!snapshot){loadForumWeekly();loadMeetingItems()}}if(name==='draft')loadOpinionDraftWeeks().catch(()=>{});if(name==='templates')loadLiaisonCorpus();if(name==='knowledge')ensureKbChunks();if(name==='notion'&&!state.notion_overview)loadNotionOverview();return true}
 
 // Start the bundle only on wallet-enabled login screens. Importing it does
 // not mount a connector, look up accounts or request a signature.
@@ -265,12 +274,13 @@ function jobStatusRow(j,grouped=false){
   const topic=String(j.topic_id||''), floor=String(j.payload?.post_number||'');
   const source=j.workflow==='weekly'&&/^[1-9]\d{0,14}$/.test(topic)&&/^[1-9]\d{0,8}$/.test(floor)?
     ` · <a href="https://talk.nervos.org/t/${topic}/${floor}" target="_blank" rel="noreferrer">第 ${floor} 楼 ↗</a>`:'';
-  const skip=j.workflow==='weekly'&&j.status==='needs_input';
+  const skip=j.workflow==='weekly'&&j.status==='needs_input'&&!j.weekly_overlap;
   const sub=grouped?'帖子':j.workflow+' ·';
   const key=esc(j.idempotency_key);
   return `<div class="item"><div><strong>${esc(title)}</strong><p class="muted"><small>${esc(sub)} ${esc(topic)}${source}${!grouped&&j.applicant?' · 申请人 '+esc(j.applicant):''}</small></p>
+    ${j.weekly_overlap?'<p>历史周报范围重叠，已保留原始记录。外部同步前需逐楼核对。</p>':''}
     <p>${esc(j.last_error||'')}</p><div>${(j.steps||[]).map(s=>tag(s.step+' · '+s.status)).join(' ')}${j.stale?tag('已被覆盖'):''}</div>
-    ${j.payload&&!j.stale&&!['verified','core_verified','ignored'].includes(j.status)?`<button class="load-job" data-key="${key}">载入修正</button>`:''}
+    ${j.payload&&!j.stale&&!j.weekly_overlap&&!['verified','core_verified','ignored'].includes(j.status)?`<button class="load-job" data-key="${key}">载入修正</button>`:''}
     ${skip||j.stale?`<button class="dismiss-job" data-key="${key}">${skip?'跳过此楼':'忽略'}</button>`:''}</div>${tag(j.status)}</div>`;
 }
 function jobCard(j){return jobStatusRow(j)}
@@ -2636,10 +2646,10 @@ function recordFor(topic,week){
 }
 async function refreshRecords(view){
   if(!state||isGuest())return;
-  const ticket=++recordRequest,owner=state;
+  const ticket=++recordRequest,owner=state,currentSession=captureReadSession();
   try{
     const result=await api('/api/business-records');
-    if(ticket!==recordRequest||state!==owner)return;
+    if(ticket!==recordRequest||state!==owner||!currentSession())return;
     state.records=result.records;
     if(result.agenda){
       state.agenda=result.agenda;
@@ -4042,7 +4052,7 @@ function miDetailWeek(item){
 function miSelectionKey(item,label,weekly){
   return [item.post_id||item.topic_id,label,miDetailWeek(item),item.fromReview?'draft':'agenda',weekly?.entries?.length,item.latest_op_floor,item.archived].join(':');
 }
-function showMiDetail(item,label,weekly){
+function showMiDetail(item,label,weekly,taskDetail){
   if(globalThis.SparkMeeting?.locked())return false;
   const pane=miDetailBody;
   pane.replaceChildren();
@@ -4071,7 +4081,7 @@ function showMiDetail(item,label,weekly){
   pane.append(agreementSlot);
   globalThis.MinutesTable?.refreshAgreement?.(pane,item.execution?.update_agreement,topicId);
   if(!item.archived&&!item.fromReview){
-    globalThis.CommitteeTasks?.focus(pane,String(topicId),miDetailWeek(item));
+    globalThis.CommitteeTasks?.focus(pane,String(topicId),miDetailWeek(item),taskDetail);
     const notice=agendaNotice(item,recordFor(topicId,miDetailWeek(item)));
     if(notice.label||notice.hint)
       line('p',[notice.label,notice.hint].filter(Boolean).join(' · ')).className='mi-agenda-hint';
@@ -4827,10 +4837,10 @@ function sameReviewItem(a,b){
   return !!a&&!!b&&a.id===b.id&&String(a.topic_id||'')===String(b.topic_id||'');
 }
 async function refreshReviewQueues({opening=false,advance=false}={}){
-  const request=++reviewQueueRequest,ticket=reviewTicket,view=$('.view.active'),turn=viewRevision,session=state?.session;
+  const request=++reviewQueueRequest,ticket=reviewTicket,view=$('.view.active'),turn=viewRevision,currentSession=captureReadSession();
   const result=await api('/api/drafts?work=1');
-  if(request!==reviewQueueRequest||ticket!==reviewTicket)return false;
-  if(opening&&(session!==state?.session||turn!==viewRevision||view!==$('.view.active')||reviewBusy||reviewDirty()))return false;
+  if(request!==reviewQueueRequest||ticket!==reviewTicket||!currentSession())return false;
+  if(opening&&(turn!==viewRevision||view!==$('.view.active')||reviewBusy||reviewDirty()))return false;
   // Pending item reads, open editors and the floating project must refer to the same draft.
   const current=reviewDocument||reviewList[reviewIndex];
   reviewQueues={pending:[],reviewed:[],published:[]};
@@ -4849,12 +4859,12 @@ async function refreshReviewQueues({opening=false,advance=false}={}){
   }
   return true;
 }
-async function selectReviewQueue(mode,index=0,targetId=null){
+async function selectReviewQueue(mode,index=0,targetId=null,expectedRound=null){
   if(!mayLeaveReview())return;
   reviewQueueMode=mode;applyReviewWeekFilter();
   reviewIndex=targetId===null?index:reviewList.findIndex(d=>d.id===targetId);
   $$('[data-review-queue]').forEach(button=>button.classList.toggle('active',button.dataset.reviewQueue===mode));
-  await showReviewItem({missing:reviewIndex<0});
+  await showReviewItem({missing:reviewIndex<0,expectedRound});
   return reviewIndex>=0;
 }
 function renderReviewPeers(value){
@@ -5665,18 +5675,18 @@ async function openReviewQueue(){
   }catch(e){toast(e.message,true)}
 }
 async function loadReviewProposal(){
-  const d=reviewDocument,ticket=reviewTicket,view=$('#reviewProposal');
+  const d=reviewDocument,ticket=reviewTicket,view=$('#reviewProposal'),currentSession=captureReadSession();
   if(!d||proposalRequested||!['all','proposal'].includes(reviewMode))return;
   proposalRequested=true;view.textContent='正在加载提案原文…';
   try{
     const v=await api(`/api/drafts/item?id=${d.id}`);
-    if(ticket!==reviewTicket||!sameReviewItem(d,reviewDocument))return;
+    if(ticket!==reviewTicket||!currentSession()||!sameReviewItem(d,reviewDocument))return;
     if(!sameReviewItem(d,v))throw new Error('原帖与当前草稿不匹配，请重新打开核对。');
     view.textContent=v.proposal?.posts?.length?v.proposal.posts.map(post=>`【#${post.post_number} · ${post.username} · ${(post.created_at||'').slice(0,10)}】\n${post.text}`).join('\n\n'):`（提案原文加载失败：${v.proposal_error||'未知错误'}）`;
-  }catch(e){if(ticket===reviewTicket){proposalRequested=false;view.textContent='加载失败：'+e.message}}
+  }catch(e){if(ticket===reviewTicket&&currentSession()){proposalRequested=false;view.textContent='加载失败：'+e.message}}
 }
-async function showReviewItem({missing=false}={}){
-  const ticket=++reviewTicket;
+async function showReviewItem({missing=false,expectedRound=null}={}){
+  const ticket=++reviewTicket,currentSession=captureReadSession();
   miFollowTopic=null;
   reviewOrphanedEdit=missing&&reviewDirty();
   reviewDocument=null;proposalRequested=false;renderRound(null);$('#recordWarning').hidden=true;
@@ -5718,10 +5728,11 @@ async function showReviewItem({missing=false}={}){
   reviewStatus('正在加载草稿…');reviewControls();
   try{
     const v=await api(`/api/drafts/item?id=${d.id}&proposal=0`);
-    if(ticket!==reviewTicket||!sameReviewItem(d,reviewList[reviewIndex]))return;
+    if(ticket!==reviewTicket||!currentSession()||!sameReviewItem(d,reviewList[reviewIndex]))return;
+    if(expectedRound!=null&&expectedRound!==v.round_number)throw new Error('核稿轮次已变化，请更新待办。');
     if(!sameReviewItem(d,v)||v.viewer_status!==reviewQueueMode)throw new Error('草稿或审阅状态已变化，请重新打开核对。');
     applyReviewDocument(v);renderReviewMeetings(v);reviewStatus('');loadReviewProposal();
-  }catch(e){if(ticket===reviewTicket)reviewStatus('加载失败：'+e.message)}
+  }catch(e){if(ticket===reviewTicket&&currentSession())reviewStatus('加载失败：'+e.message)}
   finally{if(ticket===reviewTicket)reviewControls()}
 }
 async function persistReviewEdit(){
