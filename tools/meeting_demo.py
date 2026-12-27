@@ -10,7 +10,7 @@ import tempfile
 import threading
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import webbrowser
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -209,7 +209,8 @@ def _handler(s):
         def do_GET(self):
             if not self._allowed():
                 return
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
             if path == "/":
                 html = (ROOT / "spark_web/static/index.html").read_text(encoding="utf-8")
                 html = html.replace("<title>", "<title>本地演练 · ").replace(
@@ -222,12 +223,14 @@ def _handler(s):
             if path == "/demo.js":
                 return self._send(200, CLIENT.encode(), "text/javascript; charset=utf-8")
             if not self.extension and path in {"/api/meeting-calendar", "/api/review-reconcile",
-                                               "/api/committee-tasks", "/api/committee-tasks/detail"}:
+                                               "/api/committee-tasks", "/api/committee-tasks/detail",
+                                               "/api/committee-tasks/drafts", "/api/refresh/status"}:
                 return super().do_GET()
             if path == "/api/health":
                 return self.json(200, dict(demo=True))
-            if path == "/api/review-panel/detail":
-                return self._serve_proposal_detail(self._session())
+            if path == "/api/review-panel/detail" or (
+                    path == "/api/review-panel" and "contract" in parse_qs(parsed.query, keep_blank_values=True)):
+                return self._serve_committee(parsed, self._session(), panel=True)
             if path == "/api/liaison-corpus" and not self.extension:
                 return self.json(200, dict(indexed=0, analyzed=0, message="演练使用固定示例"))
             if path == "/api/review-panel":
