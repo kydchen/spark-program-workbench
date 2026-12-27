@@ -522,7 +522,7 @@ def project(store, meetings, pre_reviews=(), tracking=None, *, connection=None, 
             if row.get("continuation_week"):
                 continue
             if row.get("phase") == "in_progress" and when == target:
-                evidence = execution_context.describe(conn, topic, when, meetings=meetings)
+                evidence = execution_context.describe(conn, topic, when, meetings=meetings, current_week=current_week)
                 row["execution"] = evidence
                 if evidence.get("has_evidence"):
                     row["needs_reply"] = bool(evidence.get("needs_reply"))
@@ -651,7 +651,7 @@ def project(store, meetings, pre_reviews=(), tracking=None, *, connection=None, 
             row.pop("needs_reply", None)
         drafted = decision_drafts(row)
         if (no_reply or drafted or row.get("prior_publication") or row.get("earlier_request")
-                or row.get("terminal_stage")):
+                or row.get("terminal_stage") or evidence.get("terminal")):
             row.pop("needs_reply", None)
         if (active and not row.get("prior_publication") and not row.get("timeout_invalid") and (row["formal"] or
                 not row.get("origin_week") and row["outcome"] and not row.get("requires_discussion")

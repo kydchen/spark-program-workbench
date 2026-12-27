@@ -1,6 +1,8 @@
 # Spark Program Workbench（本地浏览器版）
 
-## 当前版本 v2.45.0 · 评审侧栏 v2.10.0
+## 当前版本 v2.45.0 · 原配套侧栏 v2.10.0 · 开发联调侧栏 v2.11.0
+
+[委员接口 v1 联调说明](docs/Spark-Workbench-v2.45.0-API-v1-r2.md)包含只读接口、样例和本地演练步骤。侧栏 v2.11.0 的联调状态不代表商店发布状态。
 
 团队版支持 [新入口](https://workbench.nervospark.org/) 和 [原入口](https://spark-workbench-pilot-production.up.railway.app/)。首次换站要重新连接钱包，并核对签名中的网站和登录后的委员身份。跨站共用记录，各站的登录和本地偏好独立。退出时只清除当前站的登录。请先保存正在编辑的内容再换站。
 

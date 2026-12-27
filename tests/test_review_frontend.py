@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import unittest
 
 
@@ -78,8 +79,9 @@ for(const tab of ['reviewed','published']){
 
     def test_reviewed_documents_are_read_only_and_version_is_updated(self):
         self.assertIn("reviewEditor().readOnly=!editable", self.javascript)
-        self.assertIn('CLIENT_BUILD="2.44.0"', self.javascript)
-        self.assertIn('BUILD_VERSION = "2.44.0"', self.config)
+        version = re.search(r'BUILD_VERSION = "(\d+\.\d+\.\d+)"', self.config)
+        self.assertIsNotNone(version)
+        self.assertIn(f'CLIENT_BUILD="{version.group(1)}"', self.javascript)
         self.assertIn(".review-queue-tabs", self.css)
         self.assertIn(".review-peers", self.css)
 

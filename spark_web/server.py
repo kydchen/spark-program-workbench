@@ -25,7 +25,7 @@ from . import access_codes, ai_usage, chain, backups, draft_situations, template
 from .forum import (ai_json, extract_completion, extract_new_project, extract_weekly_update,
                     fetch_topic, normalized_posts)
 from . import forum_refresh, legacy, meeting_agenda, meeting_drafts, committee_agenda, project_tracking, review_basis, review_import, review_publication, wallet_auth, weekly_report
-from . import notion_confirmation
+from . import weekly_coverage, committee_contract, committee_minutes_tasks, committee_task_evidence, notion_confirmation
 from .notion import NotionClient, NotionConflict, NotionError, refresh_policy
 from . import notion_preview, business_records, panel_details, agenda_status, tracking_review, committee_tasks
 from . import async_scene, execution_context, execution_signals, execution_funds, update_agreements
@@ -1146,6 +1146,11 @@ def _current_agenda(meetings=None):
         return review_calendar.attach(conn, agenda, utcnow())
 
 
+def _sync_scanned_agenda(board, agenda_topics, result):
+    from . import agenda_scan
+    agenda_scan.catch_up(STORE, board, agenda_topics, result, fetch=fetch_topic, clock=utcnow)
+
+
 def _sync_agenda(refreshed):
     week = _meeting_week(None)
     source = _agenda_sources(week, refreshed)
@@ -1236,7 +1241,7 @@ def _meeting_opinion_payload(topic_id: str, week: str, session: dict) -> dict:
             "username": member, "can_vote": _meeting_opinion_can_vote(session)}
 
 
-def _review_panel(session):
+def _review_panel(session, *, structured=False):
     """Current, visible committee work only. No dashboard, settings, or credentials for other services."""
     member = _meeting_opinion_identity(session)
     week = _meeting_week(None)
@@ -1256,8 +1261,9 @@ def _review_panel(session):
         # Use the same publication, deferral and reply gates as minutes and MCP.
         # Do not expose general task records or synthesize a vote for the liaison.
         records = {}
-        if member == "xingtianchunyan" and topics:
-            records = {(r["week"], r["topic_id"]): r for r in _records(connection=conn)["records"]}
+        if member == committee_contract.LIAISON and (topics or structured):
+            minutes = _records(connection=conn)
+            records = {(r["week"], r["topic_id"]): r for r in minutes["records"]}
         for topic in topics:
             info = rounds.get(topic)
             card = visible[topic]
@@ -1292,7 +1298,19 @@ def _review_panel(session):
                                          if target != week else record.get("execution") or card.get("execution") or {})
         _display_agreements(conn, cards, week)
         tasks = committee_tasks.build(conn, cards=cards, opinions=opinions, member=member,
-                                      username=session.get("username", member), week=week, now=utcnow())
+                                      username=session.get("username", member), week=week, now=utcnow(),
+                                      structured=structured)
+        if structured:
+            if member == committee_contract.LIAISON:
+                committee_minutes_tasks.enrich(tasks, records=minutes["records"], meetings=minutes["meetings"],
+                                               week=week, conn=conn)
+            else:
+                committee_minutes_tasks.suppress_deferred(tasks, rounds=rounds, opinions=opinions,
+                                                          week=week, conn=conn)
+            committee_task_evidence.enrich(tasks, cards=cards, visible=visible, week=week, member=member,
+                                           conn=conn, records=records)
+    if structured:
+        return committee_contract.tasks(dict(member=member, week=week, tasks=tasks))
     # Include the full agenda in the detail directory, without reviving archived candidates.
     directory = [row for row in panel_details.choices(topics, rounds, agenda, weekly)
                  if row["topic_id"] in visible or
@@ -1305,7 +1323,7 @@ def _review_panel(session):
                 detail_projects=directory, calendar=calendar, refresh_status=refresh_status(), tasks=tasks)
 
 
-def _proposal_detail(session, topic):
+def _proposal_detail(session, topic, *, structured=False):
     week = _meeting_week(None)
     board = legacy.load_cache() or {}
     weekly = _weekly_agenda(week, board)
@@ -1318,10 +1336,12 @@ def _proposal_detail(session, topic):
                                            connection=conn, board=board, current_week=week)
         detail = panel_details.detail(conn, topic=topic, member=_meeting_opinion_identity(session),
                                       week=week, cached=cached, board=board, weekly=weekly, pre_reviews=pre,
-                                      records=records, meetings=meetings)
+                                      records=records, meetings=meetings, structured=structured)
         _display_agreements(conn, [detail], week, board=board, snapshot=snapshot)
         if detail:
             panel_details.with_agreement(detail)
+            if structured:
+                return committee_contract.detail(detail)
         return detail
 
 
@@ -1640,6 +1660,7 @@ def enrich_jobs_state(state: dict) -> dict:
                    and other.get("idempotency_key") != job.get("idempotency_key")
                    for other in jobs):
                 job["stale"] = True
+    weekly_coverage.mark_overlaps(jobs)
     state["jobs"] = jobs
     return state
 
@@ -1648,8 +1669,13 @@ def _weekly_posts(topic_id, topic, cursor):
     if str(topic.get("id")) != topic_id or topic.get("_fetch_error") or topic.get("_fetch_incomplete"):
         raise WorkflowInputError("周报主题不符或回帖未抓全，请重新刷新")
     posts = topic.get("post_stream", {}).get("posts", [])
+    if (len(posts) < int(topic.get("posts_count") or 0)
+            or max((int(p["post_number"]) for p in posts), default=0) < int(topic.get("highest_post_number") or 0)):
+        raise WorkflowInputError("周报回帖未抓全，请重新刷新")
     rows = {}
     for post in posts:
+        if str(post.get("topic_id", topic_id)) != topic_id:
+            raise WorkflowInputError("周报楼层所属主题不符")
         number = int(post["post_number"])
         if number > max(1, cursor):
             if number in rows:
@@ -1658,8 +1684,7 @@ def _weekly_posts(topic_id, topic, cursor):
     return rows
 
 
-def _weekly_revision(post):
-    return checksum([post.get(k) for k in ("id", "post_number", "username", "cooked", "updated_at")])
+_weekly_revision = weekly_coverage.revision
 
 
 def _extract_one_weekly(topic_id, topic, post):
@@ -1682,41 +1707,19 @@ def _sync_weekly(project, topic, result):
     cursor = int(project.get("last_forum_post_number") or 0)
     posts = _weekly_posts(topic_id, topic, cursor)
     jobs = STORE.weekly_jobs(topic_id)
-    if any(a["last"] >= b["first"] and b["last"] > cursor for a, b in zip(jobs, jobs[1:])):
-        raise WorkflowInputError("历史周报作业覆盖的楼层重叠，请核对原作业")
-    # Pre-existing ranges are atomic legacy jobs. Never repackage their contents
-    # into a larger range merely because more replies have arrived.
-    last = max(cursor, 1)
-    for number in sorted(posts):
-        if number <= last:
+    floors, review = weekly_coverage.pending_floors(topic_id, cursor, posts, jobs)
+    if review:
+        result.setdefault("weekly_review", []).extend(review)
+    for number in floors:
+        update = dict(_extract_one_weekly(topic_id, topic, posts[number]), project_name=project["title"])
+        if not update.get("progress"):
+            STORE.queue_job(topic_id, "weekly", update, status="needs_input",
+                            message=f"第 {number} 楼未识别到进展，请核对原帖后忽略或补充周报")
             continue
-        if number != last + 1:
-            raise WorkflowInputError(f"缺少第 {last + 1} 楼，周报未越过该楼")
-        existing = [j for j in jobs if j["first"] <= number <= j["last"]]
-        if existing:
-            job = existing[0]
-            last = job["last"]
-            if sum(number <= n <= last for n in posts) != last - number + 1:
-                raise WorkflowInputError("历史周报范围重叠或缺楼，请核对")
-            if job["status"] in {"ignored", "needs_input"}:
-                continue
-            update = json.loads(job["payload_json"])
-            if (str(update.get("topic_id")) != topic_id or
-                    job["idempotency_key"] != f"nervos:{topic_id}:weekly:{update.get('update_key')}:v1"):
-                raise WorkflowInputError("周报作业与原始来源不符，请核对")
-            if update.get("source_revision") and update["source_revision"] != _weekly_revision(posts[last]):
-                raise WorkflowInputError(f"第 {last} 楼在提取后已修改，请核对原作业")
-        else:
-            last = number
-            update = dict(_extract_one_weekly(topic_id, topic, posts[number]), project_name=project["title"])
-            if not update.get("progress"):
-                STORE.queue_job(topic_id, "weekly", update, status="needs_input",
-                                message=f"第 {number} 楼未识别到进展，请核对原帖后忽略或补充周报")
-                continue
-            update = weekly_payload(update)
-            STORE.queue_job(topic_id, "weekly", update, status="ready",
-                            message=f"已提取第 {number} 楼周报，请核对后手动确认")
-        if not existing and topic_id not in result["weekly_updates"]:
+        update = weekly_payload(update)
+        STORE.queue_job(topic_id, "weekly", update, status="ready",
+                        message=f"已提取第 {number} 楼周报，请核对后手动确认")
+        if topic_id not in result["weekly_updates"]:
             result["weekly_updates"].append(topic_id)
 
 
@@ -1840,6 +1843,7 @@ def _sync_board(actor, board, result):
             STORE.audit(actor, "board_seeded", "nervos_talk", {"projects": len(STORE.query('SELECT * FROM projects'))})
             result["seeded"] = True
 
+        agenda_topics = {}
         in_progress_posts = {str(p["id"]): p for p in classified.get("in_progress", []) if proposal_post(p)}
         for topic_id, post in in_progress_posts.items():
             existing = STORE.query("SELECT * FROM projects WHERE topic_id=?", (topic_id,))
@@ -1850,6 +1854,7 @@ def _sync_board(actor, board, result):
                 key = STORE.queue_job(topic_id, "in_progress")
                 try:
                     topic = fetch_topic(topic_id)
+                    agenda_topics[topic_id] = topic
                     with ai_usage.operation("notion_new_project"):
                         payload = enrich_notion_payload("new-project", extract_new_project(topic))
                     STORE.set_job_payload(key, payload)
@@ -1866,7 +1871,9 @@ def _sync_board(actor, board, result):
                 cursor = int(project.get("last_forum_post_number") or 0)
                 if max(int(post.get("posts_count") or 0), int(post.get("highest_post_number") or 0)) > cursor:
                     try:
-                        _sync_weekly(project, fetch_topic(topic_id), result)
+                        topic = fetch_topic(topic_id)
+                        agenda_topics[topic_id] = topic
+                        _sync_weekly(project, topic, result)
                     except Exception as exc:
                         result["errors"].append(f"weekly {topic_id}: {exc}")
 
@@ -1909,6 +1916,7 @@ def _sync_board(actor, board, result):
                 except Exception as exc:
                     STORE.set_job_status(key, "needs_input", str(exc))
                     result["errors"].append(f"{bucket} {topic_id}: {exc}")
+        _sync_scanned_agenda(board, agenda_topics, result)
         STORE.audit(actor, "board_refreshed", "nervos_talk", result)
         result["board_counts"] = {
             "pre_review": len((classified.get("spark_program") or {}).get("pre_review", [])),
@@ -2231,18 +2239,52 @@ class Handler(BaseHTTPRequestHandler):
         if not supplied or not secrets.compare_digest(supplied, session["csrf_token"]):
             raise PermissionError("CSRF 校验失败")
 
-    def _serve_proposal_detail(self, session):
-        try:
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, keep_blank_values=True)
-            topic = panel_details.topic_key(query)
-        except ValueError as exc:
-            self.json(400, {"error": str(exc)})
+    def _serve_committee(self, parsed, session, *, panel):
+        """Both clients opt in explicitly. The caller has already checked its own session gate."""
+        is_detail = parsed.path.endswith("/detail")
+        is_queue = parsed.path.endswith("/drafts")
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        structured = "contract" in query
+        if structured or is_queue:
+            allowed = {"contract"}
+            if is_detail:
+                allowed.add("topic_id")
+            if is_queue:
+                allowed.add("status")
+            if query.get("contract") != [committee_contract.VERSION] or query.keys() - allowed:
+                self.json(400, {"error": "请使用单个 contract=v1 和该接口支持的参数"})
+                return
+        if parsed.path == "/api/refresh/status":
+            status = forum_refresh.status(STORE, legacy.load_cache(), _has_live_page(), structured=True)
+            self.json(200, committee_contract.scan(_meeting_opinion_identity(session), status))
             return
-        card = _proposal_detail(session, topic)
-        if card is None:
-            self.json(404, {"error": "工作台尚未收录这篇提案，请核对 Talk 主帖或在上会项目刷新。"})
+        if is_queue:
+            values = query.get("status", ["pending"])
+            if len(values) != 1 or values[0] not in committee_contract.DRAFT_FILTERS:
+                self.json(400, {"error": "无效的审阅队列状态"})
+                return
+            with STORE.read_snapshot() as conn:
+                rows = STORE.review_drafts(values[0], session["username"], connection=conn)
+                topic_titles.fill(rows, conn)
+                committee_tasks.attach_review_rounds(conn, rows, "id")
+            self.json(200, committee_contract.drafts(_meeting_opinion_identity(session), rows, values[0]))
             return
-        self.json(200, card)
+        if is_detail:
+            try:
+                topic = panel_details.topic_key(query)
+            except ValueError as exc:
+                self.json(400, {"error": str(exc)})
+                return
+            card = _proposal_detail(session, topic, structured=structured)
+            if card is None:
+                self.json(404, {"error": "工作台尚未收录这篇提案，请核对 Talk 主帖或在上会项目刷新。"})
+                return
+            self.json(200, card)
+            return
+        data = _review_panel(session, structured=structured)
+        if not panel and not structured:
+            data = {key: data[key] for key in ("member", "week", "tasks")}
+        self.json(200, data)
 
     def do_GET(self) -> None:
         try:
@@ -2263,7 +2305,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json(410, {"error": "扩展已迁移到 Chrome 应用商店，请刷新工作台后点击「安装/更新扩展」。",
                             "store_url": "https://chromewebstore.google.com/detail/fkdbkeddijpafgflnjnmapilkhnagkca"})
             return
-        if path == "/api/refresh/status":
+        scan_contract = path == "/api/refresh/status" and "contract" in urllib.parse.parse_qs(
+            parsed.query, keep_blank_values=True)
+        if path == "/api/refresh/status" and not scan_contract:
             if not self._session():
                 self.json(401, {"error": "请先登录"})
                 return
@@ -2306,7 +2350,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.json(200, {**result, "member": member})
             return
-        if path in {"/api/committee-tasks", "/api/committee-tasks/detail"}:
+        if scan_contract or path in {"/api/committee-tasks", "/api/committee-tasks/detail", "/api/committee-tasks/drafts"}:
             session = self._session()
             if not session or self._guest_session() or session.get("role") == "guest":
                 self.json(401, {"error": "请先登录工作台"})
@@ -2314,11 +2358,7 @@ class Handler(BaseHTTPRequestHandler):
             if _committee_talk_name(session.get("forum_username")) not in legacy.COMMITTEE_MEMBERS:
                 self.json(403, {"error": "仅限已绑定的委员会成员"})
                 return
-            if path == "/api/committee-tasks/detail":
-                return self._serve_proposal_detail(session)
-            panel = _review_panel(session)
-            self.json(200, {key: panel[key] for key in ("member", "week", "tasks")})
-            return
+            return self._serve_committee(parsed, session, panel=False)
         if path in {"/api/review-panel", "/api/review-panel/detail"}:
             session = self._session()
             if not session or session.get("auth_method") != "wallet":
@@ -2327,10 +2367,7 @@ class Handler(BaseHTTPRequestHandler):
             if _committee_talk_name(session.get("forum_username")) not in legacy.COMMITTEE_MEMBERS:
                 self.json(403, {"error": "仅限已绑定的委员会成员"})
                 return
-            if path == "/api/review-panel/detail":
-                return self._serve_proposal_detail(session)
-            self.json(200, _review_panel(session))
-            return
+            return self._serve_committee(parsed, session, panel=True)
         if path == "/api/project-tracking/preview":
             session = self._session()
             if not session or self._guest_session():

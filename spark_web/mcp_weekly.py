@@ -116,6 +116,8 @@ def _item(week, row, record, *, full=False):
     result = mcp_tools.pick(row, "topic_id phase source status selectable confirmable past_round needs_reply majority continuation_week decision_saved_at")
     result.update(mcp_tools.pick(row, "reconciled_week reconcile_required reconcile_mode material_floor material_at"))
     result.update(mcp_tools.pick(row, "terminal_stage followup_floor followup_reason followup_deferred published_floors first_notices"))
+    if active:
+        mcp_tools.focus_open_question(result, record)
     if active and week == mcp_tools.current():
         result.update(mcp_tools.pick(record, "review_optional agenda_label agenda_hint"))
     if active and row.get("pending_timeout") and record.get("pending_timeout"):

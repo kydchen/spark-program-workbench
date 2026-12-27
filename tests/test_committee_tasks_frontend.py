@@ -1,4 +1,5 @@
 """Offline task-to-project and task-to-draft navigation, with deliberately late responses."""
+import json
 import os
 import re
 from pathlib import Path
@@ -25,7 +26,7 @@ class CommitteeWeb(unittest.TestCase):
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
-        self.errors, self.urls = [], []
+        self.errors, self.urls, self.responses = [], [], {}
         self.member = 'xingtianchunyan'
         self.drafts = [dict(id=n, topic_id='118', topic_bucket='pending', title='Same', reply_week=WEEK,
                            viewer_status='pending', reply_number=n, round_number=1, draft_content='Text '+str(n),
@@ -56,6 +57,8 @@ class CommitteeWeb(unittest.TestCase):
         if url.path.startswith('/static/'):
             return route.fulfill(path=ROOT/Path(url.path).name)
         self.urls.append(url.path)
+        if url.path in self.responses:
+            return route.fulfill(json=self.responses[url.path])
         if url.path=='/api/committee-tasks':
             review=dict(title='Same', topic_id='118', draft_id=9, kind='review', next='核对原文', week=WEEK,
                         status='待审阅 · 同意措辞', missing=['A'], automatic=['B'])
@@ -145,3 +148,241 @@ class CommitteeWeb(unittest.TestCase):
         p.evaluate("()=>{state.session.role='guest';return CommitteeTasks.refresh()}")
         self.assertEqual(len(self.urls),count)
         self.assertTrue(p.is_hidden('#committeeTasks'))
+
+    def test_opt_in_uses_machine_fields_and_reply_number(self):
+        p = self.p
+        p.evaluate("""async () => {
+          const call=api;
+          window.paths=[];
+          api=async (path,...args)=>{
+            paths.push(path);
+            const data=await call(path,...args);
+            if (data.tasks) {
+              data.contract='v1'; data.is_liaison=true;
+              Object.assign(data.tasks.review[0], {number:81,reply_number:4});
+            }
+            if (data.focus) {
+              data.contract='v1'; data.focus.code='acceptance';
+              data.focus.scene='阶段性交付';
+            }
+            return data;
+          };
+          await CommitteeTasks.refresh();
+          miDetailBody.dataset.topic='118';
+          await CommitteeTasks.focus(miDetailBody,'118','2026-12-23');
+        }""")
+        self.assertEqual(p.evaluate("paths"), ["/api/committee-tasks?contract=v1",
+                                             "/api/committee-tasks/detail?contract=v1&topic_id=118"])
+        self.assertIn("回复 4", p.inner_text(".ct-line"))
+        self.assertNotIn("回复 81", p.inner_text(".ct-line"))
+        self.assertTrue(p.locator(".ct-focus details").evaluate("el=>el.open"))
+        self.assertIn("联络员总览", p.inner_text("#committeeTasks"))
+
+    def test_unknown_wire_version_is_not_legacy(self):
+        self.p.evaluate("""async () => {
+          const call=api;
+          api=async (path,...args)=>({...await call(path,...args),contract:'v9'});
+          await CommitteeTasks.refresh();
+        }""")
+        self.assertEqual(self.p.locator(".ct-line").count(), 0)
+        self.assertIn("版本不兼容", self.p.inner_text("#committeeTasks"))
+
+    def show_task(self, row, group='followup'):
+        tasks = {g: [] for g in ('vote', 'review', 'waiting', 'followup', 'reviewed')}
+        tasks[group] = [row]
+        self.responses['/api/committee-tasks'] = dict(contract='v1', tasks=tasks, member=self.member,
+                                                      can_vote=False, is_liaison=True, week=WEEK)
+        self.p.evaluate('CommitteeTasks.refresh()')
+        self.p.get_by_text({'review':'待我核稿', 'followup':'联络员跟进'}[group], exact=False).first.click()
+        self.urls.clear()
+
+    def minutes_fixture(self):
+        for name in ('minutes_table.js', 'weekly_minutes.js'):
+            self.p.add_script_tag(content=(ROOT / name).read_text(encoding='utf8'))
+        owner = '2026-12-16'
+        def entry(week, number):
+            return dict(project='Same title', topic_id='118', round=str(number),
+                        key=json.dumps([week, 'topic', '118', str(number)], separators=(',', ':')),
+                        status='暂缓', phase='pre_review', source='pending', selectable=False)
+        row = entry(owner, 2)
+        target = dict(type='minutes', topic_id='118', week=owner, round_number=2, key=row['key'])
+        self.responses['/api/business-records'] = dict(
+            meetings=[], records=[], weeks=[
+                dict(week=WEEK, meeting_ids=[], rows=[entry(WEEK, 2)]),
+                dict(week=owner, meeting_ids=[], rows=[entry(owner, 1), row])])
+        self.show_task(dict(topic_id='118', kind='vote', week=owner, title='Same title',
+                            round_number=2, target=target, followup_kind='minutes'))
+        return row
+
+    def test_exact_minutes_week_and_row_under_duplicate_titles(self):
+        row = self.minutes_fixture()
+        self.p.evaluate("document.querySelector('.ct-line').onclick()")
+        self.assertEqual(self.p.evaluate("document.querySelector('.view.active').id"), 'view-meetings')
+        self.assertEqual(self.p.evaluate('SparkMinutes.currentWeek().week'), '2026-12-16')
+        self.assertEqual(self.p.locator('#weeklyTable .wm-row.is-open').get_attribute('data-key'), row['key'])
+        self.assertEqual(self.p.locator('#weeklyTable input:checked').count(), 0)
+        self.assertEqual(self.urls, ['/api/business-records'])
+
+    def test_changed_minutes_do_not_fall_back_to_first_row(self):
+        row = self.minutes_fixture()
+        for field, changed in [('round', '3'), ('topic_id', '119'), ('past_round', True), ('key', 'other')]:
+            original = row.get(field)
+            row[field] = changed
+            self.p.evaluate("document.querySelector('.ct-line').onclick()")
+            self.assertEqual(self.p.evaluate("document.querySelector('.view.active').id"), 'view-overview')
+            self.assertIn('更新待办', self.p.inner_text('#toast'))
+            row[field] = original
+
+    def test_project_revalidates_round_and_uses_one_detail_without_sync(self):
+        self.p.evaluate("() => {renderMeetingOpinions=()=>{};}")
+        self.show_task(dict(kind='vote', topic_id='118', week=WEEK, round_number=2, title='A',
+                            target=dict(type='project', topic_id='118', week=WEEK, round_number=2)))
+        path = '/api/committee-tasks/detail'
+        self.responses[path] = dict(contract='v1', member=self.member, week=WEEK, topic_id='118',
+                                    round_number=3, focus=dict(code='proposal', scene='新案', items=[]))
+        self.p.evaluate("document.querySelector('.ct-line').onclick()")
+        self.assertEqual(self.p.evaluate("document.querySelector('.view.active').id"), 'view-overview')
+        self.assertIn('更新待办', self.p.inner_text('#toast'))
+        self.responses[path]['round_number'] = 2
+        self.urls.clear()
+        self.p.evaluate("document.querySelector('.ct-line').onclick()")
+        self.assertEqual(self.p.evaluate("document.querySelector('.view.active').id"), 'view-meeting-items')
+        self.assertIn('新案', self.p.text_content('.ct-focus'))
+        self.assertCountEqual(self.urls, ['/api/business-records', '/api/committee-tasks/detail'])
+
+    def payment_fixture(self):
+        target = dict(topic_id='118', week=WEEK, round_number=2)
+        focus = dict(matters=[dict(kind='payment', floor=f, status='open', review_reply_floor=r)
+                              for f, r in [(7, 8), (11, None)]])
+        row = dict(**target, kind='vote', title='A', followup_kind='payment', missing=[],
+                   target=dict(type='project', **target), focus=focus)
+        items = [dict(floor=12, summary='另一个事项', matters=dict(change='open')),
+                 dict(floor=11, summary='另一次请款', matters=dict(payment='open'), review_reply_floor=None),
+                 dict(floor=7, summary='<img src=x>', matters=dict(review='handled', payment='open'),
+                      review_reply_floor=8),
+                 dict(floor=5, summary='已处理', matters=dict(payment='handled'))]
+        detail = dict(**target, contract='v1', member=self.member, is_liaison=True, closed=True, archived=False,
+                      execution=dict(request_floor=12, payment_requested=False, review_items=items))
+        self.responses['/api/committee-tasks/detail'] = detail
+        return row, detail
+
+    def test_closed_payment_shows_all_open_floors_without_loading_a_ballot(self):
+        row, _ = self.payment_fixture()
+        self.show_task(row)
+        requests = []
+        self.p.on('request', lambda req: requests.append((req.method, urlsplit(req.url).path)))
+        self.p.evaluate("document.querySelector('.ct-line').onclick()")
+        self.assertEqual(requests, [('GET', '/api/committee-tasks/detail')])
+        self.assertEqual(self.p.evaluate("document.querySelector('.view.active').id"), 'view-overview')
+        panel = self.p.locator('.ct-payment')
+        self.assertIn('只读', panel.inner_text())
+        self.assertIn('<img src=x>', panel.inner_text())
+        self.assertNotIn('另一个事项', panel.inner_text())
+        self.assertEqual(panel.locator('img,input,textarea,form').count(), 0)
+        self.assertEqual(panel.locator('a').evaluate_all("links=>links.map(a=>new URL(a.href).pathname)"),
+                         ['/t/118/11', '/t/118/7', '/t/118/8'])
+        panel.locator('button').click()
+        self.assertEqual(panel.count(), 0)
+
+    def test_closed_payment_rejects_changed_identity_round_and_requests(self):
+        row, detail = self.payment_fixture()
+        self.show_task(row)
+        items = detail['execution']['review_items']
+        variants = [dict(member='another'), dict(is_liaison=False), dict(closed=False), dict(archived=True),
+                    dict(topic_id='119'), dict(week='2026-12-16'), dict(round_number=3), dict(execution=None)]
+        for changed in [dict(floor=9), dict(review_reply_floor=10), dict(matters=dict(payment='handled'))]:
+            variants.append(dict(execution=dict(review_items=[items[1], dict(items[2], **changed)])))
+        variants.append(dict(execution=dict(review_items=items+[dict(floor=14, matters=dict(payment='open'))])))
+        self.p.evaluate("document.querySelector('.ct-line').onclick()")
+        self.assertEqual(self.p.locator('.ct-payment').count(), 1)
+        for changed in variants:
+            with self.subTest(changed=changed):
+                self.responses['/api/committee-tasks/detail'] = dict(detail, **changed)
+                self.p.evaluate("""async () => {
+                  document.getElementById('toast').textContent='';
+                  await document.querySelector('.ct-line').onclick();
+                }""")
+                self.assertIn('更新待办', self.p.inner_text('#toast'))
+                self.assertEqual(self.p.locator('.ct-payment').count(), 0)
+                self.assertEqual(self.p.evaluate("document.querySelector('.view.active').id"), 'view-overview')
+        self.assertEqual(set(self.urls), {'/api/committee-tasks/detail'})
+
+    def test_closed_project_requires_a_liaison_payment_followup_without_missing_votes(self):
+        row, _ = self.payment_fixture()
+        for changed in [dict(missing=['A']), dict(followup_kind='applicant')]:
+            self.show_task(dict(row, **changed))
+            self.p.evaluate("document.querySelector('.ct-line').onclick()")
+            self.assertEqual(self.p.locator('.ct-payment').count(), 0)
+            self.assertEqual(self.p.evaluate("document.querySelector('.view.active').id"), 'view-overview')
+            self.assertIn('更新待办', self.p.inner_text('#toast'))
+        self.responses['/api/committee-tasks']['is_liaison'] = False
+        self.responses['/api/committee-tasks']['tasks']['followup'] = [row]
+        self.p.evaluate('CommitteeTasks.refresh()')
+        self.assertEqual(self.p.locator('.ct-line').count(), 0)
+        self.assertNotIn('联络员跟进', self.p.inner_text('#committeeTasks'))
+
+    def test_unknown_or_cross_topic_target_cannot_navigate(self):
+        for target in [dict(type='draft', topic_id='119', draft_id=9),
+                       dict(type='draft', topic_id='118', draft_id=2),
+                       dict(type='unknown', topic_id='118', draft_id=9)]:
+            self.show_task(dict(kind='review', topic_id='118', draft_id=9, target=target), 'review')
+            self.p.evaluate("document.querySelector('.ct-line').onclick()")
+            self.assertEqual(self.p.evaluate("document.querySelector('.view.active').id"), 'view-overview')
+            self.assertEqual(self.urls, [])
+
+    def test_same_talk_account_does_not_authorize_stale_signer_or_login(self):
+        self.p.evaluate("""async () => {
+          state.session.draft_identity={account:'signer_A'};
+          await CommitteeTasks.refresh();
+          const call=api;
+          api=(path,...args)=>path.includes('drafts?work')?
+            new Promise(res=>window.resumeQueue=()=>res(call(path,...args))):call(path,...args);
+          const pending=document.querySelector('.ct-line').onclick();
+          state.session.draft_identity.account='signer_B';
+          resumeQueue();
+          await pending;
+        }""")
+        self.assertEqual(self.p.evaluate("reviewQueues.pending.length"), 0)
+        self.assertEqual(self.p.evaluate("document.querySelector('.view.active').id"), 'view-overview')
+        self.p.evaluate("CommitteeTasks.refresh()")
+        self.urls.clear()
+        self.p.evaluate("""async () => {
+          state.session.username='another';
+          await document.querySelector('.ct-line').onclick();
+        }""")
+        self.assertEqual(self.urls, [])
+        self.assertIn('身份已变化', self.p.inner_text('#toast'))
+
+    def draft_target(self, expected_round):
+        self.show_task(dict(kind='review', topic_id='118', draft_id=9, week=WEEK, reply_number=9,
+                            review_round_number=expected_round, target=dict(type='draft', topic_id='118', draft_id=9)),
+                       'review')
+
+    def test_v1_reply_sequence_and_review_round_are_independent(self):
+        self.draft_target(1)
+        self.p.evaluate("document.querySelector('.ct-line').onclick()")
+        self.assertEqual(self.p.evaluate("[reviewDocument.id,reviewDocument.round_number]"), [9, 1])
+        self.assertEqual(self.p.evaluate('reviewEditor().value'), 'Text 9')
+
+    def test_v1_advanced_review_round_never_opens_other_draft(self):
+        self.draft_target(2)
+        self.p.evaluate("document.querySelector('.ct-line').onclick()")
+        self.assertIsNone(self.p.evaluate('reviewDocument'))
+        self.assertIn('核稿轮次已变化', self.p.text_content('#reviewEditStatus'))
+
+    def test_v1_late_draft_text_is_discarded_when_local_identity_changes(self):
+        self.draft_target(1)
+        self.p.evaluate("""() => {
+          const call=api;
+          api=(path,...args)=>path.includes('/drafts/item')?
+            new Promise(res=>window.showLateDraft=()=>res(call(path,...args))):call(path,...args);
+          window.draftNavigation=document.querySelector('.ct-line').onclick();
+        }""")
+        self.p.wait_for_function("typeof window.showLateDraft==='function'")
+        self.p.evaluate("""async () => {
+          state.session.username='another';
+          showLateDraft();
+          await draftNavigation;
+        }""")
+        self.assertIsNone(self.p.evaluate('reviewDocument'))
+        self.assertEqual(self.p.evaluate('reviewEditor().value'), '')
