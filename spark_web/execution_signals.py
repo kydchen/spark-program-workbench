@@ -7,6 +7,7 @@ import hashlib
 import re
 
 from . import first_payment, funding_notices, lifecycle, project_tracking, report_periods, review_requests
+from . import request_language as language
 from .forum import clean_html
 from .meeting_agenda import BEIJING
 
@@ -152,7 +153,7 @@ def _intent(text, *, payment_parts=None):
     excerpts = []
     # URL query strings, GitHub issue titles and PR shorthand are not questions
     # or requests for payment.
-    prose = _QUERY.sub("", re.sub(r"https?://\S+|\bpull requests?\b", "", text, flags=re.I))
+    prose = _QUERY.sub("", re.sub(r"https?://\S+|\bpull requests?\b", "", language.prose(text), flags=re.I))
     for clause in re.split(r"[。！!；;，,\n]|(?<=\.)\s+|(?<=[?？])(?=[^?？])|"
                            r"\s+and\s+(?=(?:I |we )?(?:can|could|will|please|would like|request|provide feedback)\b)",
                            prose, flags=re.I):
@@ -180,6 +181,9 @@ def _intent(text, *, payment_parts=None):
     if "payment" in flags and re.search(r"(?:已完成(?:了)?(?:全部|所有)(?:项目|交付)|"
                                         r"completed (?:the project|all (?:the )?(?:milestones|deliverables)))", prose, re.I):
         flags.add("final")
+    if not flags and language.retest(prose):
+        flags.add("question")
+        excerpts.append(" ".join(text.split())[:230])
     return sorted(flags), " · ".join(excerpts)[:320]
 
 
@@ -256,15 +260,19 @@ def observe(posts, author, project, *, incomplete=False):
             if progress:
                 event["posted_at"] = str(post.get("created_at") or "")
             supplement = event["report_kind"] not in ("reference", "receipt", "promise") and bool(material)
-            event.update(flags=flags, intent_version=1, updated=post.get("updated_at") or post.get("created_at") or "",
+            event.update(flags=flags, intent_version=2, updated=post.get("updated_at") or post.get("created_at") or "",
                          courtesy=not flags and not progress and is_courtesy(text, post=post),
                          summary=excerpt or " ".join(text.split())[:230], supplement=supplement,
                          explicit_material=explicit)
+            if flags == ["question"]:
+                event.update(_context(text))
             if "payment" in flags:
                 event["part"] = parts[0] if len(parts) == 1 else ""
         elif user != author:
             event.update(notice_digest=request_digest(user + " " + text),
                          posted_at=str(post.get("created_at") or ""))
+            if event.get("reply_to") and (answer := language.answer(text)):
+                event["topic_answer"] = answer
             # Retain compact, topic-scoped committee evidence for notices which
             # predate draft tracking. Never scan an applicant's confirmation.
             if floor > 1 and (notice := funding_notices.extract(text)):
@@ -469,8 +477,66 @@ def _history(conn, topic, week):
         yield dict(floor=floor, date=str(_day(stamp) or ""), published_at=stamp, request_floor=target, **fields)
 
 
+def _context(text):
+    if language.retest(text):
+        return {"retest": True}
+    subject = language.subject(text)
+    return {"subject": subject} if subject else {}
+
+
+def _reassess(conn, topic, source):
+    """Project v1 evidence at read time. Never rewrite history or infer from a snippet alone."""
+    events = source.get("events", [])
+    if source.get("incomplete") or not any(e.get("intent_version") == 1 for e in events):
+        return source
+    thread = _read(conn, "mcp_thread:" + str(topic))
+    observed = _day(source.get("observed"))
+    if (not observed or thread.get("complete") is not True or thread.get("source") != "agenda"
+            or str(thread.get("topic_id")) != str(topic) or _day(thread.get("as_of")) != observed):
+        return source
+    posts = {}
+    for p in thread.get("posts") or []:
+        if not isinstance(p, dict) or type(p.get("floor")) is not int or p["floor"] in posts:
+            return source
+        posts[p["floor"]] = p
+
+    def enrich(e):
+        p = posts.get(e["floor"], {})
+        text = p.get("text")
+        if not isinstance(text, str) or not text or p.get("truncated"):
+            return e
+        if not e.get("applicant"):
+            if (p.get("role") == "committee" and e.get("reply_to") and p.get("at")
+                    and p["at"] == e.get("posted_at") and (answer := language.answer(text))
+                    and any(request_digest(user.lower() + " " + text) == e.get("notice_digest")
+                            for user in project_tracking.COMMITTEE_USERS)):
+                return dict(e, topic_answer=answer)
+            return e
+        if (e.get("intent_version") != 1 or p.get("role") != "applicant" or not e.get("updated")
+                or e["updated"] != (p.get("updated_at") or p.get("at")) or e.get("flags") not in ([], ["question"])):
+            return e
+        summary = e.get("summary")
+        compact = " ".join(text.split())
+        if not summary or summary not in compact:
+            return e
+        if e["flags"] and summary not in " ".join(language.prose(text).split()) and not _intent(text)[0]:
+            # Rendering can omit code and link targets. Require an exact matching
+            # excerpt in context and no other actionable question before dropping it.
+            return dict(e, flags=[], summary=compact[:230], supplement=True)
+        if request_digest(text) == e.get("digest"):
+            if e["flags"]:
+                return dict(e, **_context(text))
+            if language.retest(text) and _intent(text)[0] == ["question"]:
+                return dict(e, flags=["question"], retest=True)
+        return e
+
+    return dict(source, events=[enrich(e) for e in events])
+
+
 def _current(conn, topic, week, source, meetings):
     from .execution_funds import confirmed_records
+    if source.get("week") == week:
+        source = _reassess(conn, topic, source)
     publications = list(_history(conn, topic, week))
     receipts = review_requests.payments(conn, topic, source, meetings)
     result = evaluate(source, settings(conn, topic), now=_day(source["observed"]),
@@ -508,10 +574,11 @@ def describe(conn, topic, week, *, meetings=None):
     return _current(conn, topic, week, source, meetings)
 
 
-def capture(conn, week, refreshed, *, cards=None):
+def capture(conn, week, refreshed, *, cards=None, observations=None):
     """Retain quiet projects in the meeting, without reopening finished work."""
     from . import legacy
-    observations = legacy.execution_snapshot(refreshed)
+    if observations is None:
+        observations = legacy.execution_snapshot(refreshed)
     if not observations:
         return
     meetings = legacy.load_data().get("meetings") or []

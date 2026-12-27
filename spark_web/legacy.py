@@ -2179,10 +2179,22 @@ def meeting_items_refresh(*, on_ready=None) -> dict:
 
 def _refresh_known_posts() -> dict:
     """获取完整的进行中和 Pending 名单，单独判断每个项目是否需要沟通。"""
-    from . import committee_agenda, execution_signals, mcp_access
+    from . import weekly_roster
     global _APPLICANT_SNAPSHOT, _EXECUTION_SNAPSHOT, _TOPIC_SNAPSHOT, _MEETING_ITEMS
-    cache = load_cache()
-    classified = (cache or {}).get("classified") or {}
+    classified = (load_cache() or {}).get("classified") or {}
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    previous = weekly_roster.current_agenda(meeting_agenda.week_start(now), _MEETING_ITEMS)
+    refreshed, snapshots, observations, history = collect_known_posts(classified, fetch_topic_posts, now, previous)
+    _APPLICANT_SNAPSHOT = snapshots
+    _EXECUTION_SNAPSHOT = (refreshed["applicant_updates"], observations)
+    _TOPIC_SNAPSHOT = (refreshed["applicant_updates"], history)
+    _MEETING_ITEMS = refreshed
+    return dict(_MEETING_ITEMS)
+
+
+def collect_known_posts(classified, read_posts, now, previous):
+    """Build one observation without publishing any in-memory or persistent state."""
+    from . import committee_agenda, execution_signals, mcp_access
     stages = committee_agenda.stages(classified)
     all_posts = [(key, post) for key in _MEETING_STATUS_BUCKETS for post in classified.get(key, [])
                  if stages.get(str(post.get("id"))) == key]
@@ -2206,9 +2218,6 @@ def _refresh_known_posts() -> dict:
                 if isinstance(item, dict)}
     meeting_items: dict[str, list] = {key: [] for key in _MEETING_BUCKETS}
 
-    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    from . import weekly_roster
-    previous = weekly_roster.current_agenda(meeting_agenda.week_start(now), _MEETING_ITEMS)
     failed_topics = {}
     seen = set()
     for cat_key, post in all_posts:
@@ -2226,7 +2235,7 @@ def _refresh_known_posts() -> dict:
             observations[str(post_id)] = (dict(post_id=post_id, title=post.get("title", ""), url=url,
                                                author=post.get("author", ""), last_op_time="", ai_summary=""), failed)
         try:
-            posts_list = fetch_topic_posts(str(post_id))
+            posts_list = read_posts(str(post_id))
         except Exception:
             continue
         if not posts_list:
@@ -2355,19 +2364,44 @@ def _refresh_known_posts() -> dict:
     for key in meeting_items:
         meeting_items[key].sort(key=lambda x: x.get("last_op_time", ""), reverse=False)
 
-    _APPLICANT_SNAPSHOT = snapshots
-    _EXECUTION_SNAPSHOT = (applicant_updates, observations)
-    _TOPIC_SNAPSHOT = (applicant_updates, history)
     status = ("failed" if len(failed_topics) == len(seen) else "partial") if failed_topics else "ok"
     message = ""
     if failed_topics:
         sample = "、".join("#"+topic for topic in list(failed_topics)[:6])
         message = f"{len(failed_topics)} 个项目跟帖未完整获取（{sample}），已有材料保留，请稍后重试。"
-    _MEETING_ITEMS = dict(applicant_updates=applicant_updates, pending_observations=pending_observations,
-                          author_floors=author_floors, items=meeting_items, updated_at=now, status=status,
-                          failed_topics=list(failed_topics), message=message,
-                          last_success_at=previous.get("last_success_at", "") if failed_topics else now)
-    return dict(_MEETING_ITEMS)
+    refreshed = dict(applicant_updates=applicant_updates, pending_observations=pending_observations,
+                     author_floors=author_floors, items=meeting_items, updated_at=now, status=status,
+                     failed_topics=list(failed_topics), message=message,
+                     last_success_at=previous.get("last_success_at", "") if failed_topics else now)
+    return refreshed, snapshots, observations, history
+
+
+def merge_scanned_topic(topic, refreshed, snapshots, observations, history):
+    """Replace only this topic in a warm roster. Leave a cold roster cold."""
+    global _APPLICANT_SNAPSHOT, _EXECUTION_SNAPSHOT, _TOPIC_SNAPSHOT, _MEETING_ITEMS
+    old = _MEETING_ITEMS
+    from . import weekly_roster
+    if not old.get("updated_at") or not weekly_roster.current_agenda(
+            meeting_agenda.week_start(refreshed["updated_at"]), old):
+        return
+    fresh = refreshed["items"]["in_progress"]
+    if not fresh:
+        return
+    items = dict(old["items"])
+    rows = list(items.get("in_progress", []))
+    for i, row in enumerate(rows):
+        if str(row.get("post_id")) == topic:
+            rows[i] = fresh[0]
+            break
+    else:
+        return
+    items["in_progress"] = rows
+    updates = {**old.get("applicant_updates", {}), **refreshed["applicant_updates"]}
+    floors = {**old.get("author_floors", {}), **refreshed["author_floors"]}
+    _APPLICANT_SNAPSHOT = {**_APPLICANT_SNAPSHOT, **snapshots}
+    _EXECUTION_SNAPSHOT = (updates, {**execution_snapshot(old), **observations})
+    _TOPIC_SNAPSHOT = (updates, {**topic_snapshot(old), **history})
+    _MEETING_ITEMS = dict(old, items=items, applicant_updates=updates, author_floors=floors)
 
 
 def meeting_items_get(*, refresh_if_empty: bool = True) -> dict:
