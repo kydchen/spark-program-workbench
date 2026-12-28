@@ -285,9 +285,22 @@ def project(events, result, receipts):
     waiting, scene = req["status"] == "waiting", req["scene"]
     # Legacy clients consume a single text field. Never bind this aggregate
     # to a new decision; use primary_summary with the selected floor/hash.
-    summary = "\n".join(f"#{r['floor']} {r['summary']}" for r in ordered if (r["status"] == "waiting") == waiting)
+    # Bound the legacy aggregate at a floor boundary. Slicing at character
+    # 1000 may turn the last amount into a different number.
+    lines = []
+    remaining = 1000
+    for row in ordered:
+        if (row["status"] == "waiting") != waiting:
+            continue
+        line = f"#{row['floor']} {row['summary']}"
+        if len(line) > remaining:
+            if remaining > 0:
+                lines.append("…")
+            break
+        lines.append(line)
+        remaining -= len(line) + 1
     result.update(scene=scene, suggested_scene=scene, reason=_reason(req), request_floor=req["floor"],
-                  request_summary=summary[:1000], primary_summary=req["summary"],
+                  request_summary="\n".join(lines), primary_summary=req["summary"],
                   request_updated_at=req["updated"], request_hash=req["digest"],
                   follow_up=req.get("follow_up", ""), payment_requested=req["payment_requested"],
                   requests=[dict(floor=r["floor"], summary=r["summary"], scene=r["scene"],

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-from . import execution_decisions, pending_timeout
+from . import execution_decisions, pending_timeout, request_language
 from .committee_writing import public_text
 
 _UNKNOWN = "待核对"
@@ -22,7 +22,7 @@ _BUDGET = re.compile(
 
 def _brief(value, size=190):
     text = " ".join(public_text(value).split()) if isinstance(value, str) else ""
-    return text[:size].rstrip() + "…" if len(text) > size else text
+    return request_language.amount_excerpt(text, size + 1)
 
 
 def _floor(value):

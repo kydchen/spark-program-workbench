@@ -15,7 +15,7 @@ from typing import Any
 
 from .config import CACHE_PATH, DATA_DIR, DATA_PATH, ENV_PATH, ROOT, load_env
 from .forum import TALK_TOPIC_PATH, TALK_TOPIC_PREFIX, clean_html, fetch_topic, fetch_topic_posts
-from . import committee_writing, draft_situations, draft_templates, drafting_characters, meeting_drafts, pre_review, project_tracking
+from . import personal_ai, committee_writing, draft_situations, draft_templates, drafting_characters, meeting_drafts, pre_review, project_tracking
 from . import approval_notice, liaison_corpus, first_payment, meeting_agenda, role_reply_templates, weekly_report
 from . import execution_replies, template_catalog, settlement, reply_brief, clarification, resubmission, pending_timeout
 from .execution_decisions import FUNDING, INTERIM, check_execution, valid_funding
@@ -264,10 +264,11 @@ def save_ai_preferences(provider: str, model: str) -> dict:
     if provider not in {"kimi", "siliconflow"}:
         raise ValueError("不支持的 AI 服务商")
     with _LOCK:
-        data = load_data()
+        # Do not persist display defaults or normalize unrelated project fields.
+        data = read_task_data(DATA_PATH)
         data["ai_provider"] = provider
         data["ai_model"] = str(model)
-        save_data(data)
+        _atomic_json(DATA_PATH, data)
     return {"ok": True}
 
 
@@ -445,15 +446,9 @@ def write_knowledge(relative: str, content: str) -> dict:
 
 
 def ai_settings() -> dict:
-    data = load_data()
-    env = load_env()
-    provider = data.get("ai_provider") or "siliconflow"
-    model = data.get("ai_model") or ("moonshot-v1-8k" if provider == "kimi" else "deepseek-ai/DeepSeek-V3")
-    return {
-        "provider": provider,
-        "model": model,
-        "has_key": bool(env.get("SPARK_KIMI_API_KEY") if provider == "kimi" else env.get("SPARK_AI_API_KEY")),
-    }
+    """Public metadata for the shared defaults, even inside a personal request."""
+    provider, key, model = shared_ai_credentials()
+    return {"provider": provider, "model": model, "has_key": bool(key)}
 
 
 def public_state(quick_links: dict[str, str]) -> dict:
@@ -781,10 +776,17 @@ def ai_draft_plan(payload: dict, *, forum_weekly: dict | None = None,
         # even if this topic has votes or minutes in the current review week.
         committee_opinions = weekly_meeting = None
     data = load_data()
-    settings = ai_settings()
     tracker = tracker_module()
-    provider = str(payload.get("provider") or settings["provider"])
-    model = str(payload.get("model") or settings["model"])
+    own = personal_ai.credentials()
+    if own:
+        provider, _, model = own
+        # A stale client may still send the shared provider and its model.
+        if payload.get("provider") == provider and payload.get("model"):
+            model = str(payload["model"])
+    else:
+        settings = ai_settings()
+        provider = str(payload.get("provider") or settings["provider"])
+        model = str(payload.get("model") or settings["model"])
     template_name = str(payload.get("template") or "")
     automatic = template_name == role_reply_templates.AUTO_TEMPLATE
     templates = merged_templates()
@@ -2041,18 +2043,29 @@ def attach_talk(meeting, index, attachment):
 # ---------------------------------------------------------------------------
 
 def ai_credentials() -> tuple[str, str, str]:
-    """返回 (provider, api_key, model)，key 取自 .env。"""
+    """Resolve the requesting member first. Background workers have no member."""
+    return personal_ai.credentials() or shared_ai_credentials()
+
+
+def shared_ai_credentials(provider: str | None = None) -> tuple[str, str, str]:
+    """Use one live source for drafts, translation, extraction and unattended jobs."""
     data = load_data()
-    provider = (data.get("ai_provider") or "siliconflow").strip()
     env = load_env()
-    if provider == "kimi":
-        key = (env.get("SPARK_KIMI_API_KEY") or "").strip()
-        model = (data.get("ai_model") or env.get("SPARK_KIMI_MODEL") or "moonshot-v1-8k").strip()
-    else:
-        provider = "siliconflow"
-        key = (env.get("SPARK_AI_API_KEY") or "").strip()
-        model = (data.get("ai_model") or env.get("SPARK_AI_MODEL") or "deepseek-ai/DeepSeek-V3").strip()
-    return provider, key, model
+
+    def value(name: str) -> str:
+        return (env.get(name) or os.environ.get(name) or "").strip()
+
+    selected = (data.get("ai_provider") or "").strip()
+    if not selected:
+        selected = "kimi" if value("SPARK_KIMI_API_KEY") and not value("SPARK_AI_API_KEY") else "siliconflow"
+    provider = provider or selected
+    if provider not in {"kimi", "siliconflow"}:
+        raise ValueError("请选择有效的 AI 服务商")
+    kimi = provider == "kimi"
+    prefix = "SPARK_KIMI" if kimi else "SPARK_AI"
+    model = (data.get("ai_model") or "").strip() if provider == selected else ""
+    model = model or value(prefix + "_MODEL") or ("moonshot-v1-8k" if kimi else "deepseek-ai/DeepSeek-V3")
+    return provider, value(prefix + "_API_KEY"), model
 
 
 def generate_tone_knowledge() -> str:
@@ -2060,7 +2073,7 @@ def generate_tone_knowledge() -> str:
     meetings = load_data().get("meetings", [])
     if not meetings:
         raise ValueError("暂无会议纪要，无法生成知识库")
-    provider, key, _model = ai_credentials()
+    provider, key, model = ai_credentials()
     if not key:
         raise ValueError("未配置 API Key，请先在设置中配置 SPARK_AI_API_KEY / SPARK_KIMI_API_KEY")
     tracker = tracker_module()
@@ -2113,7 +2126,7 @@ def generate_tone_knowledge() -> str:
 
 所有决议纪要（含主帖与关联帖内容）:
 {all_content}"""
-    content, err = call_ai(provider, key, prompt, "deepseek-ai/DeepSeek-V4-Flash")
+    content, err = call_ai(provider, key, prompt, model)
     if err or not content:
         raise RuntimeError(f"AI 分析失败: {err or '空返回'}")
     save_tone(content.strip())

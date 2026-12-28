@@ -61,3 +61,48 @@ def answer(text):
     if _CONDITIONAL.search(text) and re.search(r"\b(?:if you|otherwise|please specify)\b|如果|请先", text, re.I):
         return "promotion"
     return ""
+
+
+# A comma followed by exactly three digits inside a number is not a clause break.
+# Keep the source punctuation for display and for the original Talk evidence.
+_CLAUSE_BREAK = re.compile(
+    r"[。！!；;\n]|(?<!\d)[，,]|[，,](?!\d{3}(?!\d))|(?<=\.)\s+|(?<=[?？])(?=[^?？])|"
+    r"(?=(?:并(?:且)?|但(?:是)?)(?:暂不|无需|不必|请勿|不用|不要))|"
+    r"\s+and\s+(?=(?:I |we )?(?:can|could|will|please|would like|request|provide feedback)\b)", re.I)
+_COORDINATED = re.compile(
+    r"^(?:并(?:且)?|同时|以及)\s*(?:(?:按(?:照)?|根据|依照)(?:原(?:先|来)?|此前|之前|既定|双方)?"
+    r"(?:约定|计划|协议|安排|合同|比例)\s*)?(?:拨付|发放|支付|拨款|打款|放款)(?!的|方式|记录|时间|流程|地址|情况|历史|已)"
+    r"|^and\s+(?:(?:also|then)\s+)?(?:release|disburse|pay|transfer|issue)\b", re.I)
+_NUMBER = r"(?<![\d.,，])\d+(?:[,，]\d{3})*(?:\.\d+)?"
+_UNIT = r"(?:CKB|USD[IT]?|美元|美金|[%％])"
+_AMOUNT = re.compile(rf"{_NUMBER}\s*{_UNIT}|(?:[$＄]|CKB|USD[IT]?)\s*{_NUMBER}", re.I)
+
+
+def clauses(text):
+    """Yield the preceding delimiter and clause. Never carry intent across a sentence."""
+    start, separator = 0, ""
+    for match in _CLAUSE_BREAK.finditer(text):
+        yield separator, text[start:match.start()]
+        start, separator = match.end(), match[0]
+    yield separator, text[start:]
+
+
+def coordinated_payment(text):
+    return bool(_COORDINATED.match(text.lstrip()))
+
+
+def amount_excerpt(text, limit):
+    """Shorten only presentation text. Keep a complete amount with its currency."""
+    if len(text) <= limit:
+        return text
+    # If the amount falls beyond the cutoff, show its immediate context, not a
+    # partial number. Never join two parts of the same number across an ellipsis.
+    amounts = list(_AMOUNT.finditer(text))
+    if not amounts or amounts[-1].end() < limit:
+        return text[:limit-1].rstrip() + "…"
+    end = amounts[-1].end()
+    start = max(0, end - limit + 2)
+    for amount in amounts:
+        if amount.start() < start < amount.end():
+            start = amount.end()
+    return "…" + text[start:end].strip() + ("…" if end < len(text) else "")
