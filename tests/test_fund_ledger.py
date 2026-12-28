@@ -23,7 +23,10 @@ def source():
              funding_action="all", payout_ckb="350", budget="")])
 
 
-class Register(unittest.TestCase):
+class RegisterFixture(unittest.TestCase):
+    def meeting(self):
+        return source()
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = self.root / "spark_task_data.json"
@@ -31,7 +34,7 @@ class Register(unittest.TestCase):
         self.enterContext(patch.multiple(legacy, DATA_PATH=self.path, DATA_DIR=self.root))
         self.store = storage.Store(self.root / "spark_workbench.db")
         self.enterContext(patch.object(server, "STORE", self.store))
-        legacy._atomic_json(self.path, dict(meetings=[source()]))
+        legacy._atomic_json(self.path, dict(meetings=[self.meeting()]))
         decision_store.initialize(self.store)
         post = dict(id=11, username="owner", post_number=1, raw=BENEFICIARY, created_at="2026-01-01T00:00:00Z")
         forum_intake.capture(self.store, {"id":900}, dict(id=900,post_stream={"posts":[post]}), "2026-01-01T01:00:00Z")
@@ -62,6 +65,17 @@ class Register(unittest.TestCase):
         with self.store.read_snapshot() as c:
             return log.snapshot(c, TOPIC)
 
+    def amounts(self, first, second="100"):
+        tx = self.bundle["transaction"]["transaction"]
+        units = ledger_proof._units(first, 8)
+        other = ledger_proof._units(second, 8)
+        tx["outputs"][0]["capacity"] = hex(units)
+        tx["outputs"][2]["capacity"] = hex(other)
+        tx["outputs"][1]["capacity"] = hex(700*sample.CKB - units - other - 1000)
+        self.claim["amount"] = first
+
+
+class Register(RegisterFixture):
     def test_outputs_have_independent_keys_and_void_is_append_only(self):
         self.assertIsNone(self.state()["matched_payout"])
         one = self.submit()
@@ -190,6 +204,8 @@ class Register(unittest.TestCase):
         second = self.submit(revision=first,claim=dict(self.claim,output_index=2,amount="100"))
         result = self.state()
         self.assertEqual(result["approvals"][0]["unmatched_ckb"], "49.99999999")
+        self.assertEqual(result["project_fees_ckb"], "0.99999999")
+        self.assertIsNone(result["funding_above_grant_ckb"])
         self.assertEqual(result["transactions"], [dict(network="mainnet", tx_hash=sample.TX,
             change_ckb="399", fee_ckb="0.99999999", change_indices=[1], matched_indices=[0,2], output_count=4)])
         log.void(self.store, revision=second, actor="operator", target=second, reason="review")
@@ -231,3 +247,143 @@ class Register(unittest.TestCase):
                                       "2026-01-01T02:00:00Z")
         self.assertFalse(result["edited"])
         self.submit()
+
+
+class FundingBuffer(RegisterFixture):
+    def meeting(self):
+        doc = source()
+        doc["resolutions"][0].update(decision="部分通过并结项", funding_action="approve",
+                                     budget="87.5%", paid_ckb="0")
+        return doc
+
+    def transfer(self, parent, index, kind, target, amount):
+        source_tx = parent["transaction"]
+        cell = source_tx["outputs"][index]
+        units = ledger_proof._units(amount, 8)
+        change = int(cell["capacity"], 16) - units - 1000
+        self.assertGreaterEqual(change, 0)
+        outputs = [(target, units)] + ([(cell["lock"], change)] if change else [])
+        height = int(parent["tx_status"]["block_number"], 16) + 1
+        tx = "0x" + str(height) * 64
+        detail = sample.rpc_result(tx, height, outputs)
+        detail["tx_status"]["block_hash"] = "0x" + str(height + 3) * 64
+        detail["transaction"]["inputs"] = [dict(previous_output=dict(tx_hash=source_tx["hash"],
+                                                                     index=hex(index)))]
+        self.bundle = dict(network="mainnet", transaction=detail, parents={source_tx["hash"]: parent})
+        self.claim.update(kind=kind, tx_hash=tx, sender=sample.address(cell["lock"]),
+                          recipient=sample.address(target), amount=amount)
+        return detail
+
+    def test_funding_buffer_and_fees_do_not_change_project_budget(self):
+        # The treasury funds 400 + 100. Its fee does not consume project funds.
+        treasury = sample.rpc_result(sample.PREV, 2, [(sample.MAIN, 1000 * sample.CKB)])
+        funding = self.transfer(treasury, 0, "funding", sample.PROJECT, "500")
+        first = self.submit()
+        summary = self.state()
+        self.assertEqual(summary["matched_funding"], "500")
+        self.assertEqual(summary["funding_above_grant_ckb"], "100")
+        self.assertIsNone(summary["project_fees_ckb"])
+        self.assertIsNone(summary["matched_payout"])
+        self.assertEqual(summary["approvals"][0]["grant"], "400")
+        self.assertEqual(summary["approvals"][0]["amount"], "350")
+        self.transfer(funding, 0, "payout", sample.APPLICANT, "351")
+        with self.assertRaisesRegex(log.LedgerError, "超出"):
+            self.submit(revision=first)
+        payout = self.transfer(funding, 0, "payout", sample.APPLICANT, "350")
+        second = self.submit(revision=first)
+        # An independent, unregistered deposit cannot cover extra fees.
+        other = sample.rpc_result(sample.TX, 4, [(sample.PROJECT, 300 * sample.CKB)])
+        self.transfer(other, 0, "refund", sample.MAIN, "150")
+        with self.assertRaisesRegex(log.LedgerError, "退款"):
+            self.submit(revision=second)
+        # The return spends precisely the payout's change less the return fee.
+        self.transfer(payout, 1, "refund", sample.MAIN, "149.99998")
+        self.submit(revision=second)
+        summary = self.state()
+        self.assertEqual(summary["matched_refund"], "149.99998")
+        self.assertEqual(summary["matched_payout"], "350")
+        self.assertEqual(summary["project_fees_ckb"], "0.00002")
+        self.assertEqual(summary["funding_above_grant_ckb"], "100")
+        self.assertEqual(summary["approvals"][0]["unmatched_ckb"], "0")
+
+
+class FractionalInstalment(RegisterFixture):
+    def meeting(self):
+        doc = source()
+        doc["resolutions"][0].update(decision="同意拨款", funding_action="approve", grant_ckb="1753",
+                                     budget="20%", payout_ckb="350.6")
+        return doc
+
+    def test_adjacent_whole_ckb_only(self):
+        unit = sample.CKB
+        self.assertTrue(log.is_rounding(350*unit+1, 351*unit))
+        self.assertTrue(log.is_rounding(351*unit-1, 350*unit))
+        for expected, actual in [(350*unit, 351*unit), (350*unit, 350*unit), (350*unit+1, 350*unit+2),
+                                 (350*unit+1, 352*unit), (350*unit+1, 349*unit), (1, 0), (-1, unit),
+                                 (True, unit), (1, float(unit)), (None, unit)]:
+            with self.subTest(expected=expected, actual=actual):
+                self.assertFalse(log.is_rounding(expected, actual))
+
+    def test_rounded_up_uses_chain_amount_and_preserves_approval(self):
+        self.amounts("351")
+        first = self.submit()
+        result = self.state()
+        self.assertEqual(result["matched_payout"], "351")
+        approval = result["approvals"][0]
+        self.assertEqual(approval["amount"], "350.6")
+        self.assertEqual(approval["paid_ckb"], "351")
+        self.assertEqual(approval["rounding_delta_ckb"], "0.4")
+        self.assertEqual(approval["unmatched_ckb"], "0")
+        with self.assertRaisesRegex(log.LedgerError, "超出"):
+            self.submit(revision=first, claim=dict(self.claim, amount="100", output_index=2))
+        log.void(self.store, revision=first, actor="recorder", target=first, reason="check")
+        approval = self.state()["approvals"][0]
+        self.assertIsNone(approval["paid_ckb"])
+        self.assertIsNone(approval["rounding_delta_ckb"])
+        self.assertEqual(approval["unmatched_ckb"], "350.6")
+
+    def test_rounded_down_and_source_suspension(self):
+        self.amounts("350")
+        self.submit()
+        approval = self.state()["approvals"][0]
+        self.assertEqual(approval["paid_ckb"], "350")
+        self.assertEqual(approval["rounding_delta_ckb"], "-0.6")
+        self.assertEqual(approval["unmatched_ckb"], "0")
+        post = dict(id=11, post_number=1, hidden=True)
+        forum_intake.capture(self.store, {"id":900}, dict(id=900, post_stream=dict(posts=[post])),
+                             "2026-01-03T00:00:00Z")
+        approval = self.state()["approvals"][0]
+        for key in ("paid_ckb", "rounding_delta_ckb", "unmatched_ckb"):
+            self.assertIsNone(approval[key])
+
+    def test_no_tolerance_for_fractional_overage_or_two_whole_units(self):
+        for amount in ("350.60000001", "350.7", "351.00000001", "352"):
+            self.amounts(amount)
+            with self.subTest(amount=amount), self.assertRaisesRegex(log.LedgerError, "超出"):
+                self.submit()
+        self.assertIsNone(self.state()["matched_payout"])
+
+    def test_multiple_outputs_share_one_rounding_decision(self):
+        self.amounts("200", "151")
+        first = self.submit()
+        self.assertEqual(self.state()["approvals"][0]["unmatched_ckb"], "150.6")
+        self.submit(revision=first, claim=dict(self.claim, output_index=2, amount="151"))
+        result = self.state()
+        self.assertEqual(result["matched_payout"], "351")
+        self.assertEqual(result["project_fees_ckb"], "0.00001")
+        self.assertEqual(result["approvals"][0]["rounding_delta_ckb"], "0.4")
+
+
+class FinalInstalment(RegisterFixture):
+    def meeting(self):
+        doc = source()
+        doc["resolutions"][0].update(paid_ckb="40", reserved_ckb="9.4", payout_ckb="350.6")
+        return doc
+
+    def test_rounding_cannot_spend_prior_commitments_even_without_posted_history(self):
+        self.amounts("351")
+        with self.assertRaisesRegex(log.LedgerError, "资助总额"):
+            self.submit()
+        self.amounts("350")
+        self.submit()
+        self.assertEqual(self.state()["approvals"][0]["rounding_delta_ckb"], "-0.6")

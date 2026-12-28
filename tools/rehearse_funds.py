@@ -26,16 +26,38 @@ def migrate(store, state, inputs, *, interrupt=False):
         return data
 
     wallets = read("local-wallets.json") if (inputs / "local-wallets.json").exists() else []
+    capture_path, registry_path = inputs/"capture.json", inputs/"registry.json"
+    tracking = json.loads((state / "project_tracking.json").read_text(encoding="utf-8-sig"))
+    preview = None
+    if any(p.exists() or p.is_symlink() for p in (capture_path, registry_path)):
+        from tools.reconcile_history import load_object
+        from spark_web import fund_review
+        registry = load_object(registry_path)
+        preview = fund_review.prepare(load_object(capture_path), registry,
+                                      {str(t["topic_id"]): t for t in tracking["projects"]})
+        # Review-only mappings never become authority for formal postings.
+        # Any independently approved local wallet must agree with this evidence.
+        from spark_web import ledger_proof, payment_guard
+        for approved in wallets:
+            for row in registry["projects"]:
+                same = payment_guard.round_id(row["topic_id"]) == payment_guard.round_id(approved["topic_id"])
+                a = ledger_proof.canonical_address("mainnet", approved["wallet"])
+                b = ledger_proof.canonical_address("mainnet", row["wallet"])
+                if same != (a == b):
+                    raise ValueError("Conflicting wallet evidence")
     if (inputs / "rows.json").exists() or (inputs / "tables.json").exists():
         rows, tables = read("rows.json"), read("tables.json")
-    elif wallets:
+    elif wallets or preview is not None:
         rows = tables = None
     else:
         raise ValueError("No source set")
     links = read("link-candidates.json") if (inputs / "link-candidates.json").exists() else []
-    tracking = json.loads((state / "project_tracking.json").read_text(encoding="utf-8-sig"))
     with store.transaction() as db:
         records = ledger_import.build(db, tracking, rows, tables, links, wallets)
+        if preview is not None:
+            fund_review.add_decision_checks(preview, records)
+            records.extend(fund_review.sources(preview, registry))
+            records.sort(key=lambda row: row["ref"])
         if interrupt:
             db.execute("""CREATE TEMP TRIGGER simulate_ledger_failure BEFORE INSERT ON audit_events
                 WHEN NEW.action='fund_ledger_import' BEGIN SELECT RAISE(ABORT,'interrupted import'); END""")
@@ -44,7 +66,12 @@ def migrate(store, state, inputs, *, interrupt=False):
         saved = fund_ledger.facts(db)
         if saved != records:
             raise ValueError("Source evidence not reproduced")
-    return ledger_import.reconcile(saved)
+    report = ledger_import.reconcile(saved)
+    if preview is not None:
+        from collections import Counter
+        report["reviews"] = dict(projects=len(preview["projects"]), batch=preview["batch"],
+                                 alerts=dict(Counter(i["code"] for i in preview["issues"])))
+    return report
 
 
 def check_change(state, before, after):

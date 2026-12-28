@@ -11,10 +11,11 @@ import json
 import re
 import sqlite3
 
-from . import business_records, chain, decision_store, forum_intake, ledger_proof, payment_guard
+from . import business_records, chain, decision_store, execution_funds, forum_intake, ledger_proof, payment_guard
 from .storage import Store, checksum
 
 _TABLES = {"fund_sources_v1", "fund_events_v1"}
+_SHANNONS = 100_000_000
 _DDL = (
     """CREATE TABLE fund_sources_v1(
         ref TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, topic TEXT NOT NULL,
@@ -69,7 +70,7 @@ def _events(conn):
                 checksum([seq, prev, action, actor, body]) == digest)
         require(actor == a_actor and a_op == "fund_ledger_" + action and a_target == digest
                 and json.loads(details) == {"sequence": seq, "previous": prev})
-        require(action in ({"import"} if not history else {"receipt", "void"}))
+        require(action in ({"import"} if not history else {"receipt", "void", "review"}))
         history.append(dict(id=digest, action=action, body=body, actor=actor, audit_id=audit))
         previous = digest
     return history
@@ -82,7 +83,11 @@ def validate(conn):
             require(not conn.execute("SELECT 1 FROM audit_events WHERE action GLOB 'fund_ledger_*' LIMIT 1").fetchone())
         return []
     history = _events(conn)
-    require(history and history[0]["body"]["manifest"] == _digest(facts(conn)))
+    records = facts(conn)
+    require(history and history[0]["body"]["manifest"] == _digest(records))
+    if any(e["action"] == "review" for e in history):
+        from . import fund_review
+        fund_review._replay(history, records)
     require(len(history) == conn.execute(
         "SELECT count(*) FROM audit_events WHERE action GLOB 'fund_ledger_*'").fetchone()[0])
     return history
@@ -146,6 +151,37 @@ def _reason(text):
     return text.strip()
 
 
+def is_rounding(expected, actual):
+    """Compare a fractional CKB reference and a whole CKB payment in shannons.
+
+    Either adjacent whole amount is plausible. This is not an allowance on
+    integer approvals, a transfer instruction, or an override of the grant cap.
+    """
+    return (type(expected) is int and type(actual) is int and expected > 0 and actual > 0
+            and expected % _SHANNONS != 0 and actual % _SHANNONS == 0
+            and abs(actual - expected) < _SHANNONS)
+
+
+def _check_payout(row, current, amount, usage):
+    # Round at most once for the whole instalment, not independently for every
+    # output. After the instalment closes, corrections require an explicit void.
+    approved = row["payout_units"]
+    prior = usage["decision_payout"]
+    total = prior + amount
+    require(approved and not is_rounding(approved, prior)
+            and (total <= approved or is_rounding(approved, total)), "本次超出批准的实付额度")
+    grant = row["grant_units"]
+    require(grant and amount + usage["payout"] <= grant, "超出本轮资助总额")
+    if total > approved:
+        # A decision may mention earlier paid/reserved sums not captured as
+        # receipts yet. Do not use that space to accommodate upward rounding.
+        original = next((r for r in current[row["meeting_id"]]["resolutions"]
+                         if checksum(r) == row["row_digest"]), None)
+        require(original, "缺少原始批准依据")
+        paid, reserved = execution_funds._balances(original)
+        require(paid + reserved + total <= grant, "超出本轮资助总额")
+
+
 def _beneficiary(conn, topic, url, proof, original=None):
     if proof["kind"] != "payout":
         return ""
@@ -205,7 +241,8 @@ def post(store, *, actor, revision, claim, decision_ref, wallet_ref, recipient_s
         require(topic and topic == wallet["topic"] and not page["issues"]
                 and business_records.meeting_topic({"main_post_url": recipient_source}) == topic,
                 "项目、收款原楼或多签映射待核")
-        require(_matches(row, _current(conn)) and row["eligible"] and not row["issues"], "决议过期或缺少批准依据")
+        current = _current(conn)
+        require(_matches(row, current) and row["eligible"] and not row["issues"], "决议过期或缺少批准依据")
         require(proof["asset"] == "CKB", "历史代币可核验，缺少同资产正式批准字段时禁止入实付")
         require(page["wallet"] == (proof["recipient"] if proof["kind"] == "funding" else proof["sender"]),
                 "非指定项目钱包")
@@ -229,6 +266,7 @@ def post(store, *, actor, revision, claim, decision_ref, wallet_ref, recipient_s
                 require(fact["ref"] == decision_ref, "其他决议已引用同一笔交易")
         active = _active(history)
         amount, usage = proof["units"], Counter()
+        project_fees = {}
         for entry in active.values():
             payment = entry["proof"]
             if payment["tx_hash"] == tx:
@@ -240,17 +278,19 @@ def post(store, *, actor, revision, claim, decision_ref, wallet_ref, recipient_s
             if entry["group"] == group:
                 require(entry["wallet"] == page["wallet"], "同一资助轮钱包冲突")
                 usage[payment["kind"]] += payment["units"]
+                if payment["kind"] in {"payout", "refund"}:
+                    project_fees[payment["tx_hash"]] = payment["fee_shannons"]
                 if entry["decision_ref"] == decision_ref:
                     usage["decision_" + payment["kind"]] += payment["units"]
         kind = proof["kind"]
+        # Funding may include a fee/rounding buffer, but never enlarges the grant.
         if kind == "payout":
-            require(row["payout_units"] and row["payout_units"] >= amount + usage["decision_payout"],
-                    "本次超出批准的实付额度")
+            _check_payout(row, current, amount, usage)
             require(not row["settlement_tx"] or row["settlement_tx"] == tx, "结算哈希不一致")
-        if kind in {"payout", "funding"}:
-            require(row["grant_units"] and amount + usage[kind] <= row["grant_units"], "超出本轮资助总额")
         if kind == "refund":
-            require(row["terminal"] and usage["funding"] >= usage["refund"] + usage["payout"] + amount,
+            project_fees[tx] = proof["fee_shannons"]
+            spent = usage["refund"] + usage["payout"] + amount + sum(project_fees.values())
+            require(row["terminal"] and usage["funding"] >= spent,
                     "退款缺少终止决议或对应转入凭证")
         require(not usage["refund"] or kind == "refund", "已发生退款，请核对资助轮次")
         return _append(conn, history, "receipt", actor, dict(
@@ -272,8 +312,9 @@ def void(store, *, actor, revision, target, reason):
 
 
 def _amount(units):
-    whole, fraction = divmod(units, 100_000_000)
-    return f"{whole}.{fraction:08d}".rstrip("0").rstrip(".")
+    whole, fraction = divmod(abs(units), _SHANNONS)
+    sign = "-" if units < 0 else ""
+    return f"{sign}{whole}.{fraction:08d}".rstrip("0").rstrip(".")
 
 
 def snapshot(conn, topic):
@@ -283,6 +324,7 @@ def snapshot(conn, topic):
     history = validate(conn)
     out = dict(topic_id=topic, group=group, revision="", state="not_imported", currency="CKB",
                matched_payout=None, matched_refund=None, matched_funding=None, proofs=[], sources={}, review=[],
+               project_fees_ckb=None, funding_above_grant_ckb=None,
                approvals=[], transactions=[], historical_references=[])
     if not history:
         return out
@@ -300,6 +342,7 @@ def snapshot(conn, topic):
                                       ("network", "tx", "index", "asset", "amount", "matched", "floor", "talk_topic")}
                                      for r in items if r["kind"] in ("archive_output", "notice_output")]
     transactions, allocated, suspended = {}, Counter(), set()
+    project_fees = {}
     for key, entry in _active(history).items():
         if entry["group"] != group:
             continue
@@ -318,6 +361,8 @@ def snapshot(conn, topic):
             suspended.add(entry["decision_ref"])
         else:
             totals[proof["kind"]] += proof["units"]
+            if proof["kind"] in {"payout", "refund"}:
+                project_fees[proof["tx_hash"]] = proof["fee_shannons"]
             if proof["kind"] == "payout":
                 allocated[entry["decision_ref"]] += proof["units"]
             # Fee and change belong to the whole transaction, independent of the number of claims.
@@ -327,13 +372,26 @@ def snapshot(conn, topic):
                 output_count=proof["output_count"], matched_indices=[]))
             tx["matched_indices"].append(proof["output_index"])
     out["transactions"] = list(transactions.values())
+    if project_fees:
+        out["project_fees_ckb"] = _amount(sum(project_fees.values()))
+    grants = {sources[a["ref"]]["grant_units"] for a in out["approvals"] if a["current"]}
+    if len(grants) > 1:
+        out["review"].append("grant_conflict")
+    elif len(grants) == 1 and "funding" in totals:
+        out["funding_above_grant_ckb"] = _amount(max(0, totals["funding"] - next(iter(grants))))
     for approval in out["approvals"]:
         ref = approval["ref"]
         row = sources[ref]
-        approval["unmatched_ckb"] = None
+        approval.update(unmatched_ckb=None, paid_ckb=None, rounding_delta_ckb=None)
         if approval["current"] and ref not in suspended and not row["issues"]:
             # The remainder may already have been sent. This is an evidence gap only.
-            approval["unmatched_ckb"] = _amount(row["payout_units"] - allocated[ref])
+            expected, actual = row["payout_units"], allocated[ref]
+            approval["paid_ckb"] = _amount(actual) if actual else None
+            if is_rounding(expected, actual):
+                approval["rounding_delta_ckb"] = _amount(actual - expected)
+                approval["unmatched_ckb"] = "0"
+            else:
+                approval["unmatched_ckb"] = _amount(expected - actual)
         else:
             out["review"].append("approval_pending")
     out["review"] = sorted(set(out["review"]))
