@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # with existing committee workflows. Always run the complete default suite too.
 DETACHED = (
     "independent_continuity", "fund_ledger", "ledger_proof", "ledger_import",
+    "history_reconciliation", "fund_registry", "fund_review", "fund_review_http",
     "detached_runtime", "notion_off_scan", "forum_intake", "decision_store",
     "decision_audit", "backup_recovery", "mcp_timeline", "committee_contract",
     "committee_payment_followup", "meeting_demo", "review_publication",
