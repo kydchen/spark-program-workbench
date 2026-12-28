@@ -46,7 +46,12 @@ def run(path, *, detached=False):
         match = re.search(r"Ran (\d+) tests? in ", result.stdout)
         count = int(match[1]) if match else 0
         failed = result.returncode or not count or "skipped=" in result.stdout
-        return path.name, count, (result.stdout[-3000:] or "empty output") if failed else ""
+        # One browser crash can cascade into many new_page errors. Keep the
+        # first traceback as well as the unittest summary, without retrying.
+        output = result.stdout
+        if len(output) > 9000:
+            output = output[:6000] + "\n... middle omitted ...\n" + output[-3000:]
+        return path.name, count, (output or "empty output") if failed else ""
 
 
 def main():
