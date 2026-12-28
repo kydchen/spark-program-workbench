@@ -24,7 +24,11 @@ jobs:
         run: |
           python -m pip install 'mcp==1.29.0' 'cryptography==50.0.0' 'playwright==1.62.0' 'jsonschema==4.26.0' 'websockets>=14,<17'
           python -m playwright install --with-deps chromium
-          python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print("SPARK_TEST_CHROMIUM="+p.chromium.executable_path); p.stop()' >> "$GITHUB_ENV"
+          # Use the matching Chromium headless shell for offline popup tests.
+          shell_path="$(find "$HOME/.cache/ms-playwright" -type f -name chrome-headless-shell -print -quit)"
+          test -n "$shell_path" && test -x "$shell_path" || exit 1
+          "$shell_path" --version
+          echo "SPARK_TEST_CHROMIUM=$shell_path" >> "$GITHUB_ENV"
       - name: Wallet build and tests
         working-directory: deploy/railway/wallet-auth
         run: |
