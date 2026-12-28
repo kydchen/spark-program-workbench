@@ -89,7 +89,7 @@ def _guard(conn, key, week, info, data):
 def _locked(conn, key, week, info):
     return (info.get("inherited") or info.get("warning") or info.get("closed")
             or any(business_records.meeting_topic(res) == key
-                   for row in legacy.load_data().get("meetings", ())
+                   for row in legacy.decision_meetings(conn)
                    if business_records.date_week(row.get("date")) == week
                    for res in row.get("resolutions") or ())
             or key in live_meeting.queued_topics(conn, week)
@@ -133,15 +133,19 @@ def catch_up(store, board, topics, result, *, fetch, clock):
             "SELECT topic_id,data FROM agenda_rounds WHERE week=? AND bucket='in_progress'", (week,))}
     for post in classified.get("in_progress", ()):
         key = str(post["id"])
+        if fetch is None:
+            if key not in topics:
+                continue
+            saved.setdefault(key, {})
         if key not in saved or stages.get(key) != "in_progress" or not committee_agenda.TOPIC.fullmatch(key):
             continue
         info = saved.pop(key)
         floor = info.get("floor") or 0
-        if info.get("bucket") != "in_progress" or not floor:
+        if fetch is not None and (info.get("bucket") != "in_progress" or not floor):
             continue
         try:
             last = max(int(post.get("posts_count") or 0), int(post.get("highest_post_number") or 0))
-            if last <= floor:
+            if fetch is not None and last <= floor:
                 continue
             topic = topics[key] if key in topics else fetch(key)
             stamp = clock()

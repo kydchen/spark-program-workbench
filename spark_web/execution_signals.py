@@ -608,7 +608,7 @@ def capture(conn, week, refreshed, *, cards=None, observations=None):
         observations = legacy.execution_snapshot(refreshed)
     if not observations:
         return
-    meetings = legacy.load_data().get("meetings") or []
+    meetings = legacy.decision_meetings(conn)
     active = []
     visible = {str(r.get("post_id")): r for r in refreshed["items"].get("in_progress", [])}
     for topic, (card, observation) in observations.items():

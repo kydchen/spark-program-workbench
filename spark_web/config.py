@@ -95,7 +95,14 @@ def update_https_origin(url: str, env_path: Path | None = None) -> None:
     env_path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
 
 
+# Legacy mode is retained for existing installations during the transition.
+# Unknown values fail closed, even with a valid token in the environment.
+NOTION_ENABLED = setting("SPARK_NOTION_MODE", "legacy").lower() == "legacy" and WORKSPACE_CONFIG_PATH.is_file()
+
+
 def load_workspace_config() -> dict:
+    if not NOTION_ENABLED:
+        return {}
     with WORKSPACE_CONFIG_PATH.open("r", encoding="utf-8") as handle:
         return json.load(handle)
 
@@ -107,6 +114,6 @@ PORT = int(setting("SPARK_WEB_PORT", "8765"))
 TEAM_MODE = setting_bool("SPARK_TEAM_MODE", False)
 # Legacy configuration is accepted but can no longer authorize external writes.
 AUTO_NOTION = False
-NOTION_TOKEN = setting("NOTION_TOKEN")
+NOTION_TOKEN = setting("NOTION_TOKEN") if NOTION_ENABLED else ""
 SESSION_SECRET = setting("SPARK_SESSION_SECRET") or secrets.token_hex(32)
 CSRF_SECRET = setting("SPARK_CSRF_SECRET") or secrets.token_hex(32)
