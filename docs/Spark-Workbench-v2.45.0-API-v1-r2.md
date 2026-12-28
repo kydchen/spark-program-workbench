@@ -1,8 +1,8 @@
 # Spark Program 工作台｜委员端接口与前后端分工
 
-**协作基线**　工作台 v2.45.0 · 接口 v1 · 2026-12-28 · 联调稿 r2
+**协作基线**　工作台 v2.45.0 · 接口 v1 · 2026-12-28 · 委员接口 r2 · 含手动纪要与个人 AI 更新
 
-**对应仓库**　[工作台基线 7fd81fb](https://github.com/xingtianchunyan/spark-program-workbench/tree/7fd81fb48f3f4d1110a7c73779eff43f6a7e8cdc) · [扩展 v2.11.0 兼容基线](https://github.com/xingtianchunyan/spark-program-workbench/tree/dd2854eeb7fce81c4bae4b70ceda3625268dd4c8)
+**对应仓库**　[工作台 main](https://github.com/xingtianchunyan/spark-program-workbench/tree/main) · [本次修复前 3e20226](https://github.com/xingtianchunyan/spark-program-workbench/tree/3e20226c1281961cb4b6b97951ebc01f16f5554f) · [初始基线 7fd81fb](https://github.com/xingtianchunyan/spark-program-workbench/tree/7fd81fb48f3f4d1110a7c73779eff43f6a7e8cdc) · [扩展 v2.11.0 兼容基线](https://github.com/xingtianchunyan/spark-program-workbench/tree/dd2854eeb7fce81c4bae4b70ceda3625268dd4c8)
 
 **行天负责业务判定、数据保护和接口，kydchen 负责委员看到的内容、操作路径和独立验收。** 建议先用仓库中的模拟响应做首页和项目阅读，再接核稿和资金提醒。本轮补齐首页信息、纪要入口与核对提示，保留原有表决、核稿、请款和台账规则。
 
@@ -23,6 +23,7 @@
 | 会议和跨周 | 第 3、8 节 | `tasks-deferred-day.json` 和 `tasks-deferred-next-week.json` |
 | 项目阅读与资金提醒 | 第 4 节 | `tasks-acceptance.json` 和 `detail-acceptance.json` |
 | 核稿联动和编辑保护 | 第 5、7 节 | `drafts-pending.json` |
+| 纪要和 AI 设置 | 第 7 节与[个人和共用 AI 说明](ai-settings-permissions.md) | `tests/test_minutes_authority.py` 和 `tests/test_personal_ai.py` |
 | 扫描警告与验收 | 第 6、8 节 | `scan-partial.json` |
 
 **阅读示例**　某项目第 7 楼同时申请验收与请款，第 8 楼委员会只回复验收，第 9 楼申请人致谢。界面应定位第 7 楼，保留请款提醒，允许查看第 8 楼依据。第 9 楼仅展示为最新发言。
@@ -35,6 +36,7 @@
 | 项目阅读 | 确定本轮事项、原始楼层、材料周、警告和证据 | 新案、补件、在研、验收四种阅读顺序，原帖定位和长文展开 | 最新发言与待处理楼层不同时仍能找对依据 |
 | 核稿 | 正文与整轮版本、并发校验、个人审阅和超期规则 | 队列、原帖、批注、浮窗一致，冲突时保留输入 | 重排、切账号和迟到响应不串稿，旧页不能覆盖新批注 |
 | 资金提醒 | 立项额、已批未付、已付、可用额、交易去重及冲突 | 分列显示申请、拟批、批准和支付，提示缺证并链接来源 | 验收通过后仍可存在待处理请款，未知金额不得显示为零 |
+| 纪要与 AI 配置 | 校验联络员、确认依据、个人密钥隔离及模型选择 | 区分草案和正式记录，保留独立的个人与共用设置表单 | 换账号后不重放旧请求，个人 AI 失败不使用共用额度 |
 | 数据来源 | 论坛扫描、日历、AI、MCP、扩展、Notion 与版本发布 | 展示扫描范围、数据时间、异常和重试入口 | 普通浏览无副作用，局部更新不得清除其他环节的警告 |
 
 **建议拆成三个界面 PR**，每个都附截图、操作步骤和至少一个失败场景。原计划的序号仅用于分工。
@@ -57,9 +59,11 @@
 | `/api/refresh/status?contract=v1` | `scan` | 读取扫描与快照状态。单独请求，避免每个项目重复携带 |
 | `/api/review-panel?contract=v1` 与 `/api/review-panel/detail?contract=v1&topic_id=900` | 同前两项 | 钱包侧栏只读投影。扩展现有完整面板仍使用无参数旧版 |
 
+**页面权限。** `GET /api/workbench` 提供工作台会话、写入权限和 AI 配置。第 7 节列出对应字段。它沿用页面接口，不要求委员 v1 只读响应新增设置字段，无需变更 `contract=v1` 或扩展协议。
+
 **接入范围。** 网页首页待办和阅读依据已请求 v1。个人核稿摘要与扫描状态提供给后续界面接入。完整编辑器、会议控制、扩展和 MCP 沿用原接口。
 
-已有页面改动请保留在自己的分支，先在干净基线上应用本包，再逐块移入布局和样式。`spark_web/static/committee_tasks.js` 已接 v1 列表、选中后的详情、纪要定位、关轮请款核对和稿件跳转。`spark_web/static/app.js` 已接会话比对、队列刷新、核稿轮次复核与按已读快照打开页面。无需再写一套请求逻辑。界面的文案、视觉层次和交互细节仍由 kydchen 负责。
+已有界面改动请保留在自己的分支。同步上游 `main` 后逐块合并布局和样式，跳过旧开发包和本地补丁。`spark_web/static/committee_tasks.js` 已接 v1 列表、选中后的详情、纪要定位、关轮请款核对和稿件跳转。`spark_web/static/app.js` 已接会话比对、队列刷新、核稿轮次复核与按已读快照打开页面。无需再写一套请求逻辑。界面的文案、视觉层次和交互细节仍由 kydchen 负责。
 
 **会话与版本。** 网页 v1 需要登录并绑定委员会 Talk 身份，访客不可用。侧栏别名还需要钱包会话。禁止传 `member`、`username` 或 `week` 切换身份或归属周。v1 只接受表中参数各一次。每个成功响应都包含四个公共字段。
 
@@ -85,16 +89,16 @@
 | `vote` | 待我表决 | 可能已有留言，或有因材料变化需重新确认的继承票 |
 | `review` | 待我核稿 | 本人尚未完成审阅，包括只点过同意措辞的稿件 |
 | `waiting` | 等待他人 | 按 `kind` 区分等待表决和等待核稿 |
-| `followup` | 联络员跟进 | 普通委员为空。联络员的跟进项优先放本组，避免再计入等待 |
+| `followup` | 联络员跟进 | 表决委员为空。联络员的跟进项优先放本组，避免再计入等待 |
 | `reviewed` | 本周已阅 | 本周未发布稿，本人已阅且有表决权的委员均已阅，可能含超期自动已阅。完整个人历史另查核稿队列 |
 
 | 字段 | 类型与含义 |
 |---|---|
 | `topic_id, title, week, kind` | Talk 主题 ID 始终按字符串处理，1 至 15 位正整数且无前导零。标题可回退为 `#编号`。`kind` 为 `vote` 或 `review` |
 | `status, next` | 当前状态与下一步的展示文本。逻辑分支只看分组和机器字段 |
-| `kind=vote` | `round_number` 为表决轮次，正整数或 `null`。`vote_state` 取 `none` 未表态、`commented` 仅留言、`voted` 已有表态。`inherited` 表示继承历史意见。`followup_deferred` 只表示申请人跟进暂缓，普通委员为 `false`。是否应再表态看服务端分组 |
+| `kind=vote` | `round_number` 为表决轮次，正整数或 `null`。`vote_state` 取 `none` 未表态、`commented` 仅留言、`voted` 已有表态。`inherited` 表示继承历史意见。`followup_deferred` 只表示申请人跟进暂缓，表决委员为 `false`。是否应再表态看服务端分组 |
 | `kind=review` | `draft_id` 正整数，精确打开稿件。`reply_number` 正整数或 `null`，是本周该项目回复序号。`review_round_number` 是当前稿的核稿轮次。`review_state, wording_approved` 见第 5 节 |
-| `missing[], automatic[]` | 仅联络员收到，元素为 Talk 账号。前者按类型表示待表决或待审阅成员，后者仅核稿项提供，列出超期自动已阅成员。普通委员响应中字段缺省 |
+| `missing[], automatic[]` | 仅联络员收到，元素为 Talk 账号。前者按类型表示待表决或待审阅成员，后者仅核稿项提供，列出超期自动已阅成员。表决委员响应中字段缺省 |
 
 表决项按 `topic_id + week + round_number` 区分，核稿按 `draft_id` 区分并核对 `topic_id`。旧版 `number` 在两类记录中分别对应 `round_number` 和 `reply_number`。不同组的记录不能按主题合并。以下两条可同时出现，示例省略展示字段。
 
@@ -121,7 +125,7 @@
 
 ### 3.2　联络员与委员的差异
 
-以下字段只在联络员的项目行出现。核稿的 `missing`、`automatic` 沿用上表。普通委员看不到他人的缺席名单和内部纪要理由。
+以下字段只在联络员的项目行出现。核稿的 `missing`、`automatic` 沿用上表。表决委员看不到他人的缺席名单和内部纪要理由。
 
 | 字段 | 界面处理 |
 |---|---|
@@ -186,7 +190,9 @@
  "matters":{"review":"handled","payment":"open"}}
 ```
 
-**连着看两个样例。** `tasks-acceptance.json` 和 `detail-acceptance.json` 来自同一次本地演练。第 8 楼已在工作台关联发布，表决轮次 1 已关闭。第 9 楼是致谢。联络员仍能从第 7 楼的请款核对第 8 楼验收回复，普通委员无新增票。另一组 `tasks-other-floor.json` 和 `detail-other-floor.json` 的主请求在第 6 楼，`payment_requested=false`，第 5 楼仍有待处理请款。核对入口优先指向第 5 楼。仅看主请求会漏掉这一项。
+**请款与金额。** “请验收本阶段，并按原约定拨付 30,000 CKB”在同一楼产生验收和请款两个事项，分别读取 `execution.review_items[].matters.review` 和 `.payment`。仅回复验收时，原请款仍待核对。“申请发放 20,000 CKB”在摘要和金额卡中应保留完整数字与币种，不能按逗号断句。申请文本不可回填批准额、已付额或交易凭证。
+
+**连着看两个样例。** `tasks-acceptance.json` 和 `detail-acceptance.json` 来自同一次本地演练。第 8 楼已在工作台关联发布，表决轮次 1 已关闭。第 9 楼是致谢。联络员仍能从第 7 楼的请款核对第 8 楼验收回复，表决委员无新增票。另一组 `tasks-other-floor.json` 和 `detail-other-floor.json` 的主请求在第 6 楼，`payment_requested=false`，第 5 楼仍有待处理请款。核对入口优先指向第 5 楼。仅看主请求会漏掉这一项。
 
 ### 4.3　账目只从 `funds` 取值
 
@@ -250,7 +256,20 @@
 
 ## 7　写入继续走原接口
 
-以下用于避免 UI 改动绕过已有保护。v1 只读返回不具备提交所需的版本凭据。沿用当前会话、原 `api()` 封装和 `X-CSRF-Token`。切换账号、绑定或签署身份后停止旧请求。409 时保留输入，重新读取同一对象并让用户比对，禁止在后台换新令牌重放。成功后更新详情并重读相关列表。
+以下用于避免 UI 改动绕过已有保护。v1 只读返回不具备提交所需的版本凭据。沿用当前会话、原 `api()` 封装和 `X-CSRF-Token`。切换账号、绑定或签署身份后停止旧请求。普通版本冲突返回 409 时保留输入，重新读取同一对象并让用户比对，禁止在后台换新令牌重放。成功后更新详情并重读相关列表。
+
+**团队模式的权限。** 从 `GET /api/workbench` 逐项读取下表字段。字段缺失时关闭对应写入。不要根据 `operator`、菜单可见性或另一项权限猜测。服务端会在每次写入时重新校验。
+
+| 字段 | 页面操作 |
+|---|---|
+| `can_vote` | 三名表决委员按原轮次规则投票，联络员不计票 |
+| `can_confirm_week` | 可写联络员新建、修改、删除、导入正式手动纪要，或修改关联与周纪要条目 |
+| `can_manage_ai_settings` | 联络员与三名表决委员都可以管理同一套共用 AI 设置 |
+| `can_manage_personal_ai` | 上述四人可分别维护自己的个人配置，无权指定其他人的身份 |
+
+**手动纪要。** 表决委员可解析材料、下载本地草案。403 时保留输入，不将草案计为决议或批准金额。若联络员提交通过、验收通过或拨款决定时缺少相应的线上多数，409 响应会带 `minutes_confirmation`。按 `items` 逐项核对，并用 `voters` 展示可选表决委员。确认确有线下决议后才在原请求中附带 `minutes_confirmation`，包含原 `fingerprint`、决议日期 `held_on`、至少两名实际同意的不同表决委员账号 `participants`、决议来源 `source` 和确认依据 `reason`。取消就停止，不补造线上选票。复用 `app.js` 的确认对话框，不自动重提。
+
+**两套 AI 设置。** 共用表单回填 `ai`，提交到 `POST /api/settings/ai`。个人表单仅回填本人的 `personal_ai`，提交到 `POST /api/settings/ai/personal`。起草页按 `effective_ai.scope` 显示当前使用个人或共用配置，选中生效模型。密钥框始终留空，不把密钥放入浏览器存储。切换账号时清空输入并停止旧请求。首次设置个人服务商或更换服务商须填写自己的密钥。个人调用失败时不重试共用密钥。停用、清除和异常恢复流程见[配置说明](ai-settings-permissions.md)。
 
 **表决。** `GET /api/meeting-items/opinions?topic_id=500&week=2026-12-23` 读取本人最新表态、`ballot_rules`、`closed`、`number` 和 `material`。对同一路径 POST，携带原 `topic_id, week, number`。异步提交原样回传 `material`。会中按现有路径回传 `meeting` 的 `session_id, revision, expected_own`。在研票沿用 `review_scene, budget, budget_basis`。
 
@@ -282,7 +301,7 @@
 | `schema.json` | JSON Schema 2020-12。分别校验 `$defs.tasks, detail, drafts, scan`，也可校验整个成功响应 |
 | `tasks-member.json`、`tasks-liaison.json` | 委员和联络员的可见性、同主题的不同任务类型 |
 | `drafts-pending.json` | 同意措辞后仍待审阅 |
-| `tasks-acceptance.json`、`detail-acceptance.json`、`tasks-closed-member.json` | 同一场景的联络员首页、详情、普通委员空待办。已关联第 8 楼验收回复，按第 7 楼查请款 |
+| `tasks-acceptance.json`、`detail-acceptance.json`、`tasks-closed-member.json` | 同一场景的联络员首页、详情、表决委员空待办。已关联第 8 楼验收回复，按第 7 楼查请款 |
 | `tasks-other-floor.json`、`detail-other-floor.json` | 第 6 楼是主请求，第 5 楼另有请款 |
 | `detail-unlinked.json` | 与 `tasks-member.json` 的 900 对照，模拟执行信号，未在本地关联发布。与已关轮样例分开使用 |
 | `tasks-deferred-day.json`、`tasks-deferred-next-week.json` | 提前结束会议后的联络员首页，隔周无新帖再次同步 |
@@ -296,7 +315,7 @@
 
 ### 8.1　先验收提前散会和跨周
 
-在原周 2026-12-16 建五个新申请，三位委员分别投票，主持人开始会议后未讨论任何项目就结束。再在 2026-12-23 不新增帖子同步一次。两次均保留原周和第 1 轮，联络员可找回五项，`followup` 4 项加 `waiting` 1 项。普通委员 v1 只保留 505 待投。
+在原周 2026-12-16 建五个新申请，三位委员分别投票，主持人开始会议后未讨论任何项目就结束。再在 2026-12-23 不新增帖子同步一次。两次均保留原周和第 1 轮，联络员可找回五项，`followup` 4 项加 `waiting` 1 项。表决委员 v1 只保留 505 待投。
 
 | 主题 | 初始意见 | 联络员 v1 | 打开位置 |
 |---|---|---|---|
@@ -321,7 +340,9 @@
 
 **独立验收。** 先跑三个有表决权的委员和一个联络员，分别检查各自可见字段。优先复现以下情况。
 
-- A 仅留言，B 已投票，C 尚未表态。联络员看到缺票名单，普通委员拿不到该名单。材料跨周变动时，继承票和当前待办可同时出现。
+- 表决委员仅有一票时，保存本地草案不改变正式纪要或资金记录。联络员缺少多数依据时取消确认，验证没有写入。
+- 四人分别保存不同的模拟模型和密钥，并发翻译后核对调用身份。调整共用模型，个人启用者继续使用自己的设置。切账号后旧页不能把个人密钥交给新账号。
+- A 仅留言，B 已投票，C 尚未表态。联络员看到缺票名单，表决委员拿不到该名单。材料跨周变动时，继承票和当前待办可同时出现。
 - 两个标签页打开同一稿，另一人新增批注后旧页删除失败。让 A 稿原帖延迟返回，重排队列并切换到 B，正文、原帖与浮窗都应停在 B。
 - 同楼有验收与请款，处理验收后仍保留请款。重复交易只计一次，冲突隐藏金额，`"0"` 与 `null` 分开显示。
 - 分别模拟抓取不完整、快照保存后失败、时间线单独成功。最后一次完整扫描的异常仍可见。断线、未登录、空列表分开展示。
@@ -351,6 +372,8 @@
 
 **维护约定。** 服务端字段由 `spark_web/committee_contract.py` 汇总，分组在 `committee_tasks.py`，纪要入口在 `committee_minutes_tasks.py`，首页材料和关轮请款核对在 `committee_task_evidence.py`，详情在 `panel_details.py` 和 `project_focus.py`，金额取 `execution_funds.overview`，扫描状态取 `forum_refresh.py`。界面入口为 `spark_web/static/committee_tasks.js`、`app.js` 和 `forum_scan.js`。同一版本内新增字段需同步更新文档、样例和严格的服务端输出校验。客户端忽略不认识的新增字段，对未知状态保留原文并提示核对。改名、单位、空值语义或权限变化要另开版本并保留旧调用。
 
-**本次验证边界。** 本地跑通 660 项工作台回归、89 项扩展配对回归、12 项架构检查。另以演练页 4 种身份校验 48 个 HTTP 响应，覆盖正常返回结构及网页与侧栏的一致性。逾期无票场景使用模拟逾期信号验证纪要和首页一致。结果只针对隔离环境和模拟材料，不含生产验收、真实钱包签名或 Chrome 商店发布。
+**本次权限和请款回归。** 在隔离副本中完成 1,914 项工作台测试和 12 项架构检查。覆盖模拟会话、个人与共用设置、同楼请款和金额摘录。未调用真实 AI，未操作生产环境。
+
+**API v1 r2 初始验收。** 本地跑通 660 项工作台回归、89 项扩展配对回归、12 项架构检查。另以演练页 4 种身份校验 48 个 HTTP 响应，覆盖正常返回结构及网页与侧栏的一致性。逾期无票场景使用模拟逾期信号验证纪要和首页一致。结果只针对隔离环境和模拟材料，不含生产验收、真实钱包签名或 Chrome 商店发布。
 
 工作台 PR 以 `main` 为目标。`railway-pilot` 关联自动部署，待单独确认上线后由行天处理。`review-extension` 只维护扩展。本轮不需要生产写入、同步 Notion 或提交扩展审核。

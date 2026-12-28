@@ -30,6 +30,7 @@ function captureReadSession(){
 }
 function checkSessionIdentity(previous,next,path){
   if(!previous?.username||!sameSessionIdentity(previous,next)){
+    clearAIKeyInputs();
     const message=path==='/api/drafts/edit'?'登录身份已变化，修改仍在编辑器中。请先保留正文，再重新登录。':
       '登录身份已变化，已停止操作。请先复制未提交的内容，再刷新页面核对账号。';
     throw Object.assign(new Error(message),{sessionChanged:true});
@@ -53,8 +54,58 @@ async function api(path,options={},csrfRetry=true){
       return api(path,options,false)
     }
   }
+  if(r.status===409&&v.minutes_confirmation&&request.method==="POST"){
+    const body=JSON.parse(request.body);
+    if(!body.minutes_confirmation){
+      const proof=await confirmOfflineMinutes(v.minutes_confirmation);
+      if(!proof)throw Error('尚未确认线下依据，原有内容未写入。');
+      checkSessionIdentity(session,state?.session,path);
+      return api(path,{...options,body:JSON.stringify({...body,minutes_confirmation:proof})},csrfRetry);
+    }
+  }
   if(!r.ok)throw Object.assign(new Error(v.error||`HTTP ${r.status}`),{walletNetworks:v.wallet_login,walletOnly:v.wallet_only,reviewConfirmation:v.review_confirmation,approvalConfirmation:v.approval_confirmation,firstPaymentConfirmation:v.first_payment_confirmation,manualSave:v.manual_save,usd_change:v.usd_change,status:r.status,recoveryRequired:v.recovery_required});
   return v
+}
+// Only a liaison can reach this prompt. The server rechecks the current ballot
+// and all revisions on submit. No evidence is copied into a public resolution.
+function confirmOfflineMinutes(details){
+  const dialog=document.createElement('dialog');
+  dialog.className='comment-dialog';
+  dialog.id='offlineMinutes';
+  dialog.setAttribute('aria-labelledby','offlineMinutesTitle');
+  dialog.innerHTML=`<form>
+    <h3 id="offlineMinutesTitle">核对线下决议</h3>
+    <p>下列事项缺少与本轮一致的线上多数。仅在表决委员已在线下明确同意结论和金额时补录。各项依据不同，请分开录入。</p>
+    <ul>${details.items.map(item=>`<li>${esc([item.topic?'#'+item.topic:item.project,item.week,
+      '第 '+item.round+' 轮',item.decision,item.budget,item.payout_ckb?item.payout_ckb+' CKB':''].filter(Boolean).join(' · '))}</li>`).join('')}</ul>
+    <label>决议日期<input name="held_on" type="date" required></label>
+    <label>来源<input name="source" required maxlength="1000" placeholder="例如会议名称和记录位置"></label>
+    <fieldset><legend>实际同意的表决委员（至少两人）</legend>
+      ${details.voters.map(name=>`<label><input type="checkbox" name="participants" value="${esc(name)}"> ${esc(name)}</label>`).join('')}
+    </fieldset>
+    <label>结论及金额的确认依据<textarea name="reason" class="short" required maxlength="1000"></textarea></label>
+    <p class="muted">保存后将成为正式记录。补录依据仅进内部审计，不代投票。</p>
+    <p role="alert"></p>
+    <div class="actions"><button type="button">返回核对</button><button type="submit" class="primary">确认补录</button></div>
+  </form>`;
+  document.body.append(dialog);
+  return new Promise(resolve=>{
+    let confirmed=null;
+    dialog.querySelector('button[type=button]').onclick=()=>dialog.close();
+    dialog.querySelector('form').onsubmit=event=>{
+      event.preventDefault();
+      const data=new FormData(event.target);
+      const participants=data.getAll('participants');
+      if(participants.length<2||!data.get('reason').trim()||!data.get('source').trim()){
+        dialog.querySelector('[role=alert]').textContent='请核对至少两位委员、来源和确认依据。';
+        return;
+      }
+      confirmed={...Object.fromEntries(data),participants,fingerprint:details.fingerprint};
+      dialog.close();
+    };
+    dialog.onclose=()=>{dialog.remove();resolve(confirmed)};
+    dialog.showModal();
+  });
 }
 function toast(value,bad=false){const el=$("#toast");el.hidden=false;el.textContent=typeof value==="string"?value:JSON.stringify(value,null,2);el.style.borderColor=bad?"#8b4250":"#587b31";clearTimeout(el._timer);el._timer=setTimeout(()=>el.hidden=true,12000)}
 function tag(s){return `<span class="tag ${esc(s)}">${esc(s||"unknown")}</span>`}
@@ -166,6 +217,7 @@ async function load(){
   try{fresh=await api('/api/workbench')}
   catch(error){
     if(error.status!==401)throw error;
+    clearAIKeyInputs();
     if(error.walletOnly&&!error.walletNetworks?.length)throw new Error('钱包登录暂不可用');
     if(error.walletOnly)autoCode='';
     await teamLogin({autoCode,walletNetworks:error.walletNetworks,walletOnly:error.walletOnly});
@@ -232,6 +284,7 @@ function render(){
   $('#connection').textContent=guest?'只读访问':state.config.notion_configured?'Notion 手动确认':'Notion 待配置';
   globalThis.WritingReview?.bindSession();
   globalThis.CommitteeTasks?.refresh();
+  renderAISettingsAccess();
   renderOverview();renderBoardTabs();renderBoard();renderTimeline();
   if(guest){
     for(const modal of $$('#trackingDetail, #trackingConfirm, #agreementConfirm, #trackingTools, #importTrackingDialog'))modal.close();
@@ -253,6 +306,7 @@ $('#logout').onclick=async()=>{
   if($('.view.active')?.id==='view-review'&&!mayLeaveReview())return;
   if(SparkEdits.hasUnsaved()&&!confirm('仍有未保存的输入，退出登录会丢失这些内容。确认退出？'))return;
   const button=$('#logout');
+  clearAIKeyInputs();
   button.disabled=true;
   try{
     await api('/api/logout',{method:'POST',body:'{}'});
@@ -1723,10 +1777,26 @@ function copyTemplateText(){
 /* ============================== AI 起草 ============================== */
 const AI_MODELS={"kimi":["moonshot-v1-8k","moonshot-v1-32k","moonshot-v1-128k","moonshot-v1-auto"],"siliconflow":["deepseek-ai/DeepSeek-V4-Flash","deepseek-ai/DeepSeek-V3","deepseek-ai/DeepSeek-R1","Qwen/Qwen3.6-27B","Qwen/Qwen3-235B-A22B","Qwen/QwQ-32B","Pro/moonshotai/Kimi-K2.6","Pro/Qwen/Qwen3-235B-A22B","zai-org/GLM-5.2","Pro/MiniMaxAI/MiniMax-M2.5"]};
 const DRAFT_BUCKET_LABELS={in_progress:'In-Progress',pending:'Pending',submitted:'Submitted',pre_review:'Pre-review'};
+function effectiveAI(){return state.effective_ai||state.ai||{}}
+function renderDraftModel(){
+  const model=$('#draftModel'),ai=effectiveAI();
+  const identity=JSON.stringify([state.session?.forum_username,ai.scope,ai.provider,ai.model]);
+  const selected=model.dataset.aiDefault===identity?model.value:ai.model;
+  model.dataset.aiDefault=identity;
+  $('#draftAIScope').textContent=state.can_manage_personal_ai?(ai.scope==='personal'?' · 个人':' · 共用'):'';
+  if(ai.unavailable){
+    model.replaceChildren(new Option('请在设置中恢复个人 AI',''));
+    return;
+  }
+  const names=new Set(AI_MODELS[ai.provider]||AI_MODELS.siliconflow);
+  if(ai.model)names.add(ai.model);
+  model.replaceChildren(...[...names].map(name=>new Option(name,name)));
+  if(names.has(selected))model.value=selected;
+}
 function draftProjects(){const c=boardClassified(),byId=new Map(),put=(p,bucket)=>{const labels=[DRAFT_BUCKET_LABELS[bucket],...(p.tags||[])].filter((x,i,a)=>x&&a.indexOf(x)===i);byId.set(String(p.id),{id:p.id,title:replyDisplayTitle(p.title),url:p.url,labels})};for(const bucket of['in_progress','pending','submitted'])for(const p of c[bucket]||[])put(p,bucket);for(const p of preReview())put(p,'pre_review');return [...byId.values()]}
 function renderDraftOptions(){
-  const type=$("#draftTemplate"),character=$("#draftCharacter"),meeting=$("#draftMeeting"),model=$("#draftModel");
-  const selected={type:type.value,character:character.value,meeting:meeting.value,model:model.value};
+  const type=$("#draftTemplate"),character=$("#draftCharacter"),meeting=$("#draftMeeting");
+  const selected={type:type.value,character:character.value,meeting:meeting.value};
   const signer=state.session?.draft_identity;
   const profiles=state.characters||[];
   const ownProfile=profiles.find(profile=>profile.id===signer?.character_id);
@@ -1747,12 +1817,11 @@ function renderDraftOptions(){
   $('#draftSigner').textContent=signer?'署名按当前登录身份 · '+signer.name+' (@'+signer.account+')':'';
   meeting.innerHTML='<option value="">不关联</option>'+(state.meetings||[]).filter(item=>!item.automatic||item.resolutions?.length).map(item=>
     `<option value="${esc(item.id)}">${esc(item.date)} · ${esc(item.title)}</option>`).join('');
-  const provider=state.ai?.provider||'siliconflow';
-  model.innerHTML=(AI_MODELS[provider]||AI_MODELS.siliconflow).map(name=>`<option>${esc(name)}</option>`).join('');
+  renderDraftModel();
   $("#draftProject").innerHTML='<option value="">手动输入 URL</option>'+draftProjects().map(project=>
     `<option value="${esc(project.url)}">${esc(project.labels.map(label=>`[${label}]`).join(' '))} #${esc(String(project.id))} ${esc(project.title)}</option>`).join('');
   syncDraftProjectOption();
-  for(const [key,select] of Object.entries({type,character,meeting,model})){
+  for(const [key,select] of Object.entries({type,character,meeting})){
     if(selected[key]&&[...select.options].some(option=>option.value===selected[key]))select.value=selected[key];
   }
   updateDraftAction();
@@ -1977,7 +2046,7 @@ async function loadMeetingDraftPlan(){
 $('#openAgenda').onclick=()=>switchView('meeting-items');
 function draftGenerationOptions(){
   return {character:$('#draftCharacter').value,knowledge_mode:$('#draftKnowledge').value,
-    provider:state.ai?.provider||'siliconflow',model:$('#draftModel').value,use_weekly_report:$('#draftUseWeekly').checked};
+    provider:effectiveAI().provider||'siliconflow',model:$('#draftModel').value,use_weekly_report:$('#draftUseWeekly').checked};
 }
 function meetingDraftPayload(row,options=draftGenerationOptions(),plan=meetingDraftPlan){
   const common={...options,template:row.template,topic_url:row.main_post_url};
@@ -2792,10 +2861,29 @@ function renderProgress(seen){
     el.append(button);
   }
 }
+// Older responses without a liaison capability permit local drafting only.
+function canDraftMinutes(){
+  const role=state?.session?.role;
+  return !!role&&role!=='viewer'&&role!=='guest';
+}
+function canEditMinutes(){
+  return canDraftMinutes()&&state.can_confirm_week===true;
+}
+function renderMeetingActions(busy=false){
+  const canEdit=canEditMinutes(),canDraft=canDraftMinutes();
+  $('#newMeeting').textContent=canEdit?'＋ 新建手动纪要':'＋ 草拟纪要';
+  $('#importMeetingText').textContent=canEdit?'📥 导入纪要文本':'解析纪要文本';
+  for(const id of ['newMeeting','importMeetingText'])$('#'+id).disabled=busy||!canDraft;
+  $('#importMeetings').hidden=!canEdit;
+  $('#importMeetings').disabled=busy||!canEdit;
+  if(!canEdit)$('#meetingEditor').hidden=true;
+}
 function renderMeetings(preserveEditor=false){
   if(Array.isArray(state.weeks)&&globalThis.SparkMinutes?.render&&globalThis.MinutesTable){
     return SparkMinutes.render(preserveEditor);
   }
+  renderMeetingActions();
+  $('#meetingEditor').hidden=!canEditMinutes();
   const selected=currentMeeting,meetings=state.meetings||[];
   const m=meetings.find(x=>String(x.id)===String(selected))||meetings[0]||{};
   currentMeeting=m.id??'';
@@ -2892,6 +2980,7 @@ function meetingError(error){
   toast(error.message,true);
 }
 async function fetchTalkLink(index){
+  if(!canEditMinutes())return;
   if(globalThis.SparkMinutes?.editing())return toast('请先保存原纪要的修改',true);
   if(!currentMeeting)return;
   const url=collectResolutions()[index]?.talk_url||prompt('输入 Talk 帖子 URL');
@@ -2903,6 +2992,7 @@ async function fetchTalkLink(index){
   }catch(error){meetingError(error)}
 }
 async function refreshResPosts(){
+  if(!canEditMinutes())return;
   if(globalThis.SparkMinutes?.editing())return toast('请先保存原纪要的修改',true);
   if(!currentMeeting)return toast('请先选择会议',true);
   try{
@@ -2966,14 +3056,17 @@ function exportMeetingMd(){
   downloadMinutes(meetingMarkdown(m)+'\n','internal-meeting-'+(m.date||'unknown')+'.md');
 }
 function openMeetingDialog(manual=false){
+  if(!canDraftMinutes())return;
   if(globalThis.SparkMinutes?.editing())return toast('请先保存或放弃原纪要的修改。',true);
+  const draftOnly=!canEditMinutes();
   const dialog=$('#importMeetingDialog'),fields=dialog.querySelector('fieldset');
   const raw=$('#importMeetingRaw'),status=$('#importStatus'),preview=$('#importPreview');
   const date=$('#importDate'),title=$('#importTitle'),list=$('#importResolutions');
   const save=$('#confirmImportMeeting'),regex=$('#parseRegex'),ai=$('#parseAi');
-  $('#importHeading').textContent=manual?'新建手动纪要':'导入会议纪要文本';
+  $('#importHeading').textContent=draftOnly?(manual?'草拟纪要':'解析纪要文本'):(manual?'新建手动纪要':'导入会议纪要文本');
+  $('#minutesDraftHint').hidden=!draftOnly;
   $('#importTextFields').hidden=manual;
-  save.textContent=manual?'保存纪要':'确认导入';
+  save.textContent=draftOnly?'下载本地草案 (.md)':(manual?'保存纪要':'确认导入');
   const today=new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Shanghai'});
   const coverage=$('#importCoverage'),partial=$('#acceptPartialImport');
   let version=0,rows=null,tail=0;
@@ -3042,7 +3135,8 @@ function openMeetingDialog(manual=false){
       title.value=parsed.title||'导入的会议';
       rows=resolutions;
       preview.hidden=save.disabled=false;
-      status.textContent=rows.length?'共 '+rows.length+' 条决议，可逐条编辑，确认导入后保存。':'未识别出决议，确认后仅导入日期和标题。';
+      status.textContent=draftOnly?'已解析 '+rows.length+' 条，可在下载前编辑或补充。':
+        (rows.length?'共 '+rows.length+' 条决议，可逐条编辑，确认导入后保存。':'未识别出决议，确认后仅导入日期和标题。');
     }catch(e){
       if(request===version)status.textContent='解析失败，'+e.message;
     }finally{
@@ -3054,15 +3148,23 @@ function openMeetingDialog(manual=false){
     onSave:async row=>{
       list.append(previewRow(row,rows.length));
       rows.push(row);SparkEdits.stage(dialog);
-      status.textContent='共 '+rows.length+' 条决议，点击「'+save.textContent+'」后保存。';
+      status.textContent='共 '+rows.length+' 条决议，点击「'+save.textContent+'」'+(draftOnly?'下载。':'后保存。');
     }
   });
   save.onclick=async()=>{
     if(!rows||fields.disabled||!date.reportValidity()||!title.reportValidity())return;
     if(!title.value.trim()){status.textContent='请填写会议标题。';title.focus();return}
-    if(tail&&!confirm('只解析了前 8000 字，末尾 '+tail+' 字未交给 AI。确认已自行核对遗漏，仍要保存？'))return;
-    fields.disabled=true;
+    if(tail&&!confirm('只解析了前 8000 字，末尾 '+tail+' 字未交给 AI。确认已自行核对遗漏，仍要继续？'))return;
     const data={date:date.value,title:title.value.trim(),resolutions:rows};
+    if(draftOnly){
+      downloadMinutes('# 纪要草案（未经确认，不能作为正式决议或资金依据）\n\n'+meetingMarkdown(data,2)+'\n',
+        'minutes-draft-'+data.date+'.md');
+      status.textContent='请核对本地下载的草案。工作台中的纪要和资金记录均未改变。';
+      SparkEdits.resetDialog(dialog);
+      return;
+    }
+    if(!canEditMinutes()){status.textContent='当前账号无法保存正式纪要，请保留输入并联系联络员。';return}
+    fields.disabled=true;
     try{
       const m=await api('/api/meetings',{method:'POST',body:JSON.stringify(data)});
       currentMeeting=m.id;globalThis.SparkMinutes?.loaded();
@@ -4280,7 +4382,7 @@ function renderBackup(){
   label.textContent=(b?.last_day?'最近备份 '+b.last_day+' · '+b.last_file:(b?.enabled?'等待首次备份，重载后可查看结果':'尚无自动备份'))+
     (b?.error?' · 最近一次失败（'+b.error+'），请检查磁盘、备份目录和文件完整性。':'');
 }
-function renderSettings(){renderBackup();$("#dataExportPanel").hidden=!["operator","approver","administrator"].includes(state.session?.role);$("#settingProvider").value=state.ai?.provider||'siliconflow';$("#settingModel").value=state.ai?.model||'';$("#settingTeamMode").checked=!!state.config?.team_mode;$("#systemFacts").innerHTML=`<div><span>程序版本</span><strong>${esc(state.config.version||'未知')}</strong></div><div><span>服务地址</span><strong>${esc(location.host)}</strong></div><div><span>页面关闭</span><strong>自动释放端口</strong></div><div><span>团队模式</span><strong>${state.config.team_mode?'已开启':'关闭'}</strong></div><div><span>Notion Token</span><strong>${state.config.notion_configured?'已配置':'未配置'}</strong></div><div><span>Notion 写入</span><strong>逐项确认</strong></div><div><span>AI Key</span><strong>${state.ai?.has_key?'已配置':'未配置'}</strong></div>`}
+function renderSettings(){renderBackup();$("#dataExportPanel").hidden=!["operator","approver","administrator"].includes(state.session?.role);$("#settingTeamMode").checked=!!state.config?.team_mode;$("#systemFacts").innerHTML=`<div><span>程序版本</span><strong>${esc(state.config.version||'未知')}</strong></div><div><span>服务地址</span><strong>${esc(location.host)}</strong></div><div><span>页面关闭</span><strong>自动释放端口</strong></div><div><span>团队模式</span><strong>${state.config.team_mode?'已开启':'关闭'}</strong></div><div><span>Notion Token</span><strong>${state.config.notion_configured?'已配置':'未配置'}</strong></div><div><span>Notion 写入</span><strong>逐项确认</strong></div><div><span>${state.config.team_mode?'共用 AI Key':'AI Key'}</span><strong>${state.ai?.has_key?'已配置':'未配置'}</strong></div>`}
 async function loadForumSettings(){try{state.forum_settings=await api('/api/settings/forum');renderForumSettings()}catch(e){/* 旧版本服务端或无权限时静默 */}}
 function renderForumSettings(){const v=state.forum_settings||{},team=state.config?.team_mode,input=$("#settingTalkUsername");if(input&&document.activeElement!==input){input.value=(team?state.session?.forum_username:v.talk_username)||'';input.disabled=!!team}const hint=$("#forumSettingsHint");if(hint)hint.textContent=(team?'团队身份由管理员配置；':'')+'草稿发布后可用回帖链接归档。'}
 async function loadAudit(){try{const v=await api('/api/audit');$("#auditRows").innerHTML=(v.events||[]).map(x=>`<tr><td>${esc(fmtDate(x.created_at))}</td><td>${esc(x.actor)}</td><td>${esc(x.action)}</td><td>${esc(x.target)}</td><td><small>${esc(x.details_json)}</small></td></tr>`).join('')||`<tr><td colspan="5">${empty('暂无审计记录')}</td></tr>`}catch(e){toast(e.message,true)}}
@@ -4399,6 +4501,7 @@ $("#saveCharacters").onclick=withErrorToast(async()=>{
 $("#resetCharacters").onclick=async()=>{if(!confirm('确定重置人物角色为默认？当前修改将丢失。'))return;try{await api('/api/characters/reset',{method:'POST',body:'{}'});await load();toast('人物角色已重置为默认')}catch(e){toast(e.message,true)}};
 $("#newMeeting").onclick=()=>openMeetingDialog(true);
 $("#saveMeeting").onclick=async()=>{
+  if(!canEditMinutes())return;
   const button=$('#saveMeeting'),editor=$('#meetingEditor');
   try{
     button.disabled=true;
@@ -4415,6 +4518,7 @@ $("#saveMeeting").onclick=async()=>{
   finally{button.disabled=false;editor.inert=false}
 };
 $("#deleteMeeting").onclick=async()=>{
+  if(!canEditMinutes())return;
   if(!currentMeeting||!confirm(globalThis.SparkMinutes?.editing()?'确定删除这次会议并放弃未保存的修改？':'确定删除这次会议？'))return;
   try{
     const headers={'If-Match':JSON.stringify(originalMeetingRevision()||'')};
@@ -4424,6 +4528,7 @@ $("#deleteMeeting").onclick=async()=>{
 };
 $("#addResolution").onclick=addResolutionRow;
 $("#importMeetings").onclick=()=>{
+  if(!canEditMinutes())return;
   if(globalThis.SparkMinutes?.editing())return toast('请先保存或放弃原纪要修改。',true);
   $('#meetingFile').sourceRevision=state.meetings_revision;
   $('#meetingFile').click();
@@ -4431,7 +4536,7 @@ $("#importMeetings").onclick=()=>{
 $("#meetingFile").onchange=async e=>{
   try{
     const file=e.target.files[0],revision=e.target.sourceRevision;
-    if(!file)return;
+    if(!file||!canEditMinutes())return;
     const value=JSON.parse(await file.text());
     if(!Array.isArray(value))throw new Error('JSON 顶层必须是会议数组');
     if(!confirm(`导入将用文件中的 ${value.length} 场会议替换全部原纪要。确定继续吗？`))return;
@@ -4573,7 +4678,95 @@ $("#exportAllData").onclick=async()=>{
   }catch(error){status.textContent=error.message}
   finally{button.disabled=false}
 };
-$("#saveSettings").onclick=async()=>{try{const v=await api('/api/settings/ai',{method:'POST',body:JSON.stringify({provider:$("#settingProvider").value,model:$("#settingModel").value,api_key:$("#settingKey").value})});$("#settingKey").value='';await load();toast(v)}catch(e){toast(e.message,true)}};
+function clearAIKeyInputs(){
+  $('#settingKey').value='';
+  $('#personalKey').value='';
+}
+window.addEventListener('pagehide',clearAIKeyInputs);
+function setAIModelChoices(personal){
+  const prefix=personal?'#personal':'#setting';
+  const provider=$(prefix+'Provider').value;
+  const models=AI_MODELS[provider]||AI_MODELS.siliconflow;
+  const saved=personal?state.personal_ai:state.ai;
+  const sameProvider=saved?.provider===provider;
+  $(prefix+'Key').value='';
+  $(personal?'#personalModels':'#sharedModels').replaceChildren(...models.map(name=>new Option(name,name)));
+  const preferred=sameProvider?saved.model:state.ai?.provider===provider?state.ai.model:'';
+  $(prefix+'Model').value=preferred||models[0];
+  if(personal){
+    $('#personalKey').placeholder=sameProvider&&saved.has_key?'已保存，留空保留个人 Key':'请输入自己的 API Key';
+  }
+}
+$('#settingProvider').onchange=()=>setAIModelChoices(false);
+$('#personalProvider').onchange=()=>setAIModelChoices(true);
+function renderAISettingsAccess(){
+  const allowed=state.can_manage_ai_settings===true,team=state.config.team_mode;
+  $('#aiSettingsTitle').textContent=team?'共用 AI 服务':'AI 服务';
+  $('#saveSettings').textContent=team?'保存共用设置':'保存 AI 设置';
+  $('#aiSettingsWrite').hidden=!allowed;
+  for(const id of ['#settingProvider','#settingModel','#settingKey','#saveSettings'])$(id).disabled=!allowed;
+  $('#settingProvider').value=state.ai?.provider||'siliconflow';
+  setAIModelChoices(false);
+  $('#aiSettingsHint').textContent=allowed
+    ?(team?'联络员和三位表决委员都可修改。保存后影响使用共用配置的成员和后台自动任务。':'')
+    :'当前账号无权修改共用 AI 设置。';
+
+  const own=state.can_manage_personal_ai===true,personal=own?state.personal_ai:null;
+  $('#personalAISettings').hidden=!own;
+  for(const item of $$('#personalAISettings input, #personalAISettings select, #personalAISettings button'))item.disabled=!own;
+  $('#personalEnabled').checked=!!personal?.enabled;
+  $('#personalProvider').value=personal?.provider||state.ai?.provider||'siliconflow';
+  $('#personalModel').value='';
+  $('#personalKey').value='';
+  $('#effectiveAIStatus').textContent='';
+  if(isGuest()){
+    $('#draftModel').replaceChildren();
+    delete $('#draftModel').dataset.aiDefault;
+    $('#draftAIScope').textContent='';
+  }
+  if(!own)return;
+  setAIModelChoices(true);
+  $('#clearPersonalAI').disabled=!personal?.has_key&&!personal?.unavailable;
+  const ai=effectiveAI(),status=$('#effectiveAIStatus');
+  status.classList.toggle('aiError',!!ai.unavailable);
+  status.textContent=ai.unavailable?'个人配置无法读取，AI 调用已暂停。请重新填写并保存，或清除个人设置以使用共用配置。':
+    ['当前使用'+(ai.scope==='personal'?'个人配置':'共用配置'),ai.provider==='kimi'?'Kimi':'Silicon Flow',
+      ai.model,ai.has_key?'密钥已配置':'尚未配置密钥'].join(' · ');
+}
+async function savePersonalAI(clear){
+  if(!state?.can_manage_personal_ai)return;
+  if(clear&&!confirm('确定清除我的个人模型和密钥并恢复使用共用配置？'))return;
+  const data=clear?{clear:true}:{
+    provider:$('#personalProvider').value,model:$('#personalModel').value.trim(),
+    enabled:$('#personalEnabled').checked,api_key:$('#personalKey').value.trim()
+  };
+  $('#personalKey').value='';
+  $('#savePersonalAI').disabled=$('#clearPersonalAI').disabled=true;
+  try{
+    await api('/api/settings/ai/personal',{method:'POST',body:JSON.stringify(data)});
+    await load();
+    toast(clear?'个人 AI 设置已清除':'个人 AI 设置已保存');
+  }catch(e){toast(e.message,true)}
+  finally{
+    $('#savePersonalAI').disabled=!state?.can_manage_personal_ai;
+    $('#clearPersonalAI').disabled=!state?.can_manage_personal_ai||(!state.personal_ai?.has_key&&!state.personal_ai?.unavailable);
+  }
+}
+$('#savePersonalAI').onclick=()=>savePersonalAI(false);
+$('#clearPersonalAI').onclick=()=>savePersonalAI(true);
+$("#saveSettings").onclick=async()=>{
+  if(!state?.can_manage_ai_settings)return;
+  const button=$('#saveSettings');
+  const data={provider:$('#settingProvider').value,model:$('#settingModel').value,api_key:$('#settingKey').value};
+  $('#settingKey').value='';
+  button.disabled=true;
+  try{
+    await api('/api/settings/ai',{method:'POST',body:JSON.stringify(data)});
+    await load();
+    toast('AI 设置已保存');
+  }catch(e){toast(e.message,true)}
+  finally{button.disabled=!state?.can_manage_ai_settings}
+};
 $("#saveLocalSettings").onclick=async()=>{try{const v=await api('/api/settings/local',{method:'POST',body:JSON.stringify({team_mode:$("#settingTeamMode").checked})});await load();$("#localSettingsHint").textContent=v.restart_required?'团队模式已保存，重启本地服务后生效':'设置已保存';toast('开关已保存'+(v.restart_required?'（团队模式需重启服务生效）':''))}catch(e){toast(e.message,true)}};
 $("#saveForumSettings").onclick=async()=>{try{if(state.config?.team_mode)throw new Error('团队模式请联系管理员绑定论坛账号');const username=$("#settingTalkUsername").value.trim();if(!username)throw new Error('请填写 Talk 用户名');await api('/api/settings/forum',{method:'POST',body:JSON.stringify({talk_username:username})});await load();toast('Talk 用户名已保存')}catch(e){toast(e.message,true)}};
 document.addEventListener('click',async e=>{

@@ -11,7 +11,7 @@ FROM python:3.13-slim-trixie AS mcp
 COPY deploy/railway/requirements-mcp.txt /tmp/
 RUN python -m pip install --no-cache-dir --only-binary=:all: --target=/opt/mcp -r /tmp/requirements-mcp.txt
 
-RUN python -m pip install --no-cache-dir --only-binary=:all: --target=/opt/voice websockets==16.0
+RUN python -m pip install --no-cache-dir --only-binary=:all: --target=/opt/voice websockets==16.0 cryptography==51.0.1
 
 FROM debian:trixie-slim
 RUN apt-get update \

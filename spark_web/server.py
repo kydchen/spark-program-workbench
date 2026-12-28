@@ -15,6 +15,7 @@ import time
 import traceback
 import urllib.parse
 import webbrowser
+from contextlib import ExitStack
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,6 +26,7 @@ from . import access_codes, ai_usage, chain, backups, draft_situations, template
 from .forum import (ai_json, extract_completion, extract_new_project, extract_weekly_update,
                     fetch_topic, normalized_posts)
 from . import forum_refresh, legacy, meeting_agenda, meeting_drafts, committee_agenda, project_tracking, review_basis, review_import, review_publication, wallet_auth, weekly_report
+from . import minutes_authority, personal_ai
 from . import weekly_coverage, committee_contract, committee_minutes_tasks, committee_task_evidence, notion_confirmation
 from .notion import NotionClient, NotionConflict, NotionError, refresh_policy
 from . import notion_preview, business_records, panel_details, agenda_status, tracking_review, committee_tasks
@@ -132,6 +134,7 @@ except (legacy.DataFileError, OSError) as exc:
     print("会议纪要恢复未完成，请保留数据目录并核对备份。", exc, flush=True)
 WALLET_BINDINGS = wallet_auth.bindings(legacy.COMMITTEE_MEMBERS) if TEAM_MODE else {}
 WALLET_ONLY_LOGIN = TEAM_MODE and setting_bool("SPARK_WALLET_ONLY_LOGIN")
+_SETTINGS_LOCK = threading.Lock()  # AI and local switches both rewrite the same .env file.
 PUBLIC_BOARD_BUCKETS = ("submitted", "pending", "in_progress", "rejection", "completion", "closure")
 PUBLIC_SPARK_BUCKETS = ("pre_review", "non_proposal", "official")
 LOCAL_CSRF = secrets.token_urlsafe(32)
@@ -152,6 +155,77 @@ def _forum_settings_payload() -> dict:
 
 def _committee_talk_name(value: str | None) -> str:
     return (value or "").strip().removeprefix("@").casefold()
+
+
+def _can_manage_ai_settings(session: dict) -> bool:
+    role = session.get("role")
+    if not TEAM_MODE:
+        return role == "administrator"  # Only a direct local request gets this session.
+    # Shared configuration does not grant voting or minutes privileges.
+    return (role in {"operator", "approver", "administrator"}
+            and _committee_talk_name(session.get("forum_username")) in legacy.COMMITTEE_MEMBERS)
+
+
+def _personal_ai_member(session: dict) -> str | None:
+    if TEAM_MODE and _can_manage_ai_settings(session):
+        return _committee_talk_name(session["forum_username"])
+    return None
+
+
+def _update_personal_ai(session: dict, data: dict) -> dict:
+    member = _personal_ai_member(session)
+    actor = session["username"]
+    if not member:
+        STORE.audit(actor, "personal_ai_settings", "self", {"result": "denied"})
+        raise PermissionError("仅有写入权限的联络员和表决委员可配置个人 AI")
+    try:
+        result = personal_ai.save(STORE.path.parent, member, data)
+    except ValueError:
+        STORE.audit(actor, "personal_ai_settings", "self", {"result": "invalid"})
+        raise ValueError("请检查个人 AI 设置。首次配置或切换服务商时须填写自己的 API Key") from None
+    except Exception:
+        STORE.audit(actor, "personal_ai_settings", "self", {"result": "failed"})
+        raise RuntimeError("个人 AI 设置保存失败，请检查服务器的加密依赖、密钥与存储权限") from None
+    STORE.audit(actor, "personal_ai_settings", "self", {"result": "cleared" if data.get("clear") else "saved"})
+    return result
+
+
+def _update_ai_settings(session: dict, data: dict) -> dict:
+    actor = session["username"]
+    if not _can_manage_ai_settings(session):
+        STORE.audit(actor, "ai_settings", "shared", {"result": "denied"})
+        raise PermissionError("仅有写入权限的联络员和表决委员可修改共用 AI 设置")
+    provider = data.get("provider")
+    model = data.get("model", "")
+    key = data.get("api_key", "")
+    fields = ["provider", "model"]
+    if (provider not in ("kimi", "siliconflow") or not isinstance(model, str)
+            or not isinstance(key, str) or len(key.splitlines()) > 1):
+        STORE.audit(actor, "ai_settings", "shared", {"result": "invalid"})
+        raise ValueError("请检查 AI 服务商、模型和密钥格式")
+    key = key.strip()
+    if key:
+        fields.append("api_key")
+    try:
+        with _SETTINGS_LOCK:
+            if key:
+                from .setup import write_env
+                old = load_env()
+                name = "SPARK_KIMI_API_KEY" if provider == "kimi" else "SPARK_AI_API_KEY"
+                write_env({**old, name: key})
+            try:
+                legacy.save_ai_preferences(provider, model.strip())
+            except Exception:
+                if key:
+                    write_env(old)
+                raise
+            result = legacy.ai_settings()
+    except Exception:
+        # Never return a provider exception or record submitted values in the audit trail.
+        STORE.audit(actor, "ai_settings", "shared", {"result": "failed", "fields": fields})
+        raise RuntimeError("共用 AI 设置保存失败，请重新载入并核对配置") from None
+    STORE.audit(actor, "ai_settings", "shared", {"result": "saved", "fields": fields})
+    return result
 
 
 def _ensure_talk_user(forum_username: str, *, initial_role: str = "viewer") -> dict | None:
@@ -273,9 +347,14 @@ def _topic_text_cached(topic_id: str) -> dict:
 
 
 def _render_draft(plan):
-    env = load_env()
     provider = plan["provider"]
-    api_key = env.get("SPARK_KIMI_API_KEY") if provider == "kimi" else env.get("SPARK_AI_API_KEY")
+    own = personal_ai.credentials()
+    if own:
+        if own[0] != provider:
+            raise ValueError("个人 AI 服务商已更改，请重新载入起草页面")
+        api_key = own[1]
+    else:
+        _, api_key, _ = legacy.shared_ai_credentials(provider)
     long_running = "超时" in plan["template_name"] or "[zz]" in plan["template_name"]
     timeout = 300 if long_running else 120
 
@@ -720,7 +799,7 @@ def _records(*, connection=None):
 
 
 def _can_confirm_week(session):
-    return session["role"] != "viewer" and (
+    return session.get("role") in {"operator", "approver", "administrator"} and (
         not TEAM_MODE or _committee_talk_name(session.get("forum_username")) == "xingtianchunyan")
 
 
@@ -787,16 +866,11 @@ def _checked_week_row(rows, item):
 
 
 def _edit_week_row(session, data):
-    if session["role"] == "viewer":
-        raise PermissionError("只读用户不能编辑纪要")
+    minutes_authority.require_recorder(_can_confirm_week(session))
     # Serialize the source check and the single-item update with other edits.
     with legacy.meeting_transaction(STORE) as conn:
         week, rows, _ = _weekly_rows(data, connection=conn)
         row = _checked_week_row(rows, data)
-        if (row["source"] != "manual" or data.get("memo_only") is True
-                or row.get("review_scene") or data.get("review_scene") or
-                "因超时关停" in (row.get("decision"), data.get("decision"))) and not _can_confirm_week(session):
-            raise PermissionError("请由联络员编辑自动汇总的周纪要")
         if row.get("reconcile_required"):
             raise ReviewConflict("请先核对跨周归并后的意见与原决议")
         if row.get("continuation_week"):
@@ -806,19 +880,27 @@ def _edit_week_row(session, data):
                 raise PermissionError("请由联络员使用绑定钱包核对建议")
             from .mcp_tools import consume_minutes
             consume_minutes(conn, session["username"], str(data["ai_suggestion"]), WALLET_BINDINGS, week, row)
-        result = minutes_edit.save(conn, week, row, data)
+        result = minutes_edit.save(conn, week, row, data, team=TEAM_MODE)
         if row["topic_id"] and not row["past_round"] and not result.get("memo"):
             conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
                          ("minutes_saved:"+week+":"+row["topic_id"], utcnow()))
         if week == _meeting_week(None) and row["phase"] in weekly_roster.RECURRING:
             # A note can be the week's first edit, before the first agenda sync.
             weekly_roster.capture(conn, week, classified=(legacy.load_cache() or {}).get("classified") or {})
+        evidence = result.pop("audit_details", {})
         STORE.audit_in(conn, session["username"], "weekly_minutes_edited", row["topic_id"],
-                       {"week": week, "source": row["source"], "round": row["round"], **result})
+                       {"week": week, "source": row["source"], "round": row["round"],
+                        **evidence, **result})
     return result
 
 
-def _check_meeting_changes(conn, session, before, after):
+def _approval_evidence(conn, before, after, data):
+    if not TEAM_MODE:
+        return {}
+    return minutes_authority.verify(conn, minutes_authority.changes(before, after), data)
+
+
+def _check_meeting_changes(conn, before, after):
     linked = review_reconcile.links(conn)
     if linked:
         def protected(meetings):
@@ -846,15 +928,12 @@ def _check_meeting_changes(conn, session, before, after):
                    if isinstance(m, dict) and isinstance(m.get("resolutions"), list)
                    for row in m["resolutions"])
     if structured(before) or structured(after):
-        if not _can_confirm_week(session):
-            # Older editors can still maintain unrelated non-execution meetings.
-            if [m for m in before if structured([m])] != [m for m in after if structured([m])]:
-                raise PermissionError("请由联络员编辑执行评审记录")
         execution_funds.validate_meetings(conn, before, after)
 
 
 def _write_meeting(session, payload, meeting_id="", *, delete=False):
     """Validate the document the editor actually displayed, including deletes."""
+    minutes_authority.require_recorder(_can_confirm_week(session))
     with legacy.meeting_transaction(STORE) as conn:
         before = legacy.load_data().get("meetings", [])
         if not delete:
@@ -874,20 +953,20 @@ def _write_meeting(session, payload, meeting_id="", *, delete=False):
                 after = [proposed if m is current else m for m in before]
             else:
                 after.append(proposed)
-        _check_meeting_changes(conn, session, before, after)
+        _check_meeting_changes(conn, before, after)
+        proof = _approval_evidence(conn, before, after, payload)
         if delete:
             saved = legacy.delete_meeting(meeting_id)
         else:
             saved = legacy.update_meeting(meeting_id, payload) if meeting_id else legacy.new_meeting(payload)
         action = "meeting_deleted" if delete else ("meeting_updated" if meeting_id else "meeting_created")
         STORE.audit_in(conn, session["username"], action, meeting_id or saved["id"],
-                       {"before": checksum(current) if current else "", "after": "" if delete else checksum(saved)})
+                       {"before": checksum(current) if current else "", "after": "" if delete else checksum(saved), **proof})
         return saved
 
 
 def _meeting_posts(session, meeting_id, data, *, link):
-    if session["role"] == "viewer":
-        raise PermissionError("只读用户不能修改会议")
+    minutes_authority.require_recorder(_can_confirm_week(session))
     attachment = None
     if link:
         minutes_edit.checked_meeting(legacy.load_data().get("meetings", []), meeting_id, data.get("revision"))
@@ -901,10 +980,11 @@ def _meeting_posts(session, meeting_id, data, *, link):
         result = (legacy.attach_talk(proposed, int(data["index"]), attachment) if link
                   else legacy.refresh_resolution_posts(proposed))
         source["meetings"] = [proposed if m is current else m for m in before]
-        _check_meeting_changes(conn, session, before, source["meetings"])
+        _check_meeting_changes(conn, before, source["meetings"])
+        proof = _approval_evidence(conn, before, source["meetings"], data)
         legacy.save_data(source)
         STORE.audit_in(conn, session["username"], "meeting_linked" if link else "meeting_posts_refreshed",
-                       meeting_id, {"before": checksum(current), "after": checksum(proposed)})
+                       meeting_id, {"before": checksum(current), "after": checksum(proposed), **proof})
         return result
 
 
@@ -914,6 +994,7 @@ def _replace_section(session, data):
         raise ValueError("请从回复模板编辑器逐项保存，不能整体覆盖模板或历史归档")
     if name != "meetings":
         return legacy.replace_section(name, value)
+    minutes_authority.require_recorder(_can_confirm_week(session))
     with legacy.meeting_transaction(STORE) as conn:
         if not isinstance(value, list) or not all(isinstance(m, dict) for m in value):
             raise ValueError("JSON 顶层必须是会议数组")
@@ -929,12 +1010,13 @@ def _replace_section(session, data):
             if identifier in seen:
                 raise ValueError("导入文件中会议编号重复，请核对后重试")
             seen.add(identifier)
-        _check_meeting_changes(conn, session, before, value)
+        _check_meeting_changes(conn, before, value)
         if data.get("revision") != checksum(before):
             raise ReviewConflict("原纪要已更新或缺少版本，未覆盖。请刷新核对，再重新选择导入文件。")
+        proof = _approval_evidence(conn, before, value, data)
         result = legacy.replace_section(name, value)
         STORE.audit_in(conn, session["username"], "meetings_imported", "meetings",
-                       {"before": checksum(before), "after": checksum(value), "count": len(value)})
+                       {"before": checksum(before), "after": checksum(value), "count": len(value), **proof})
         return result
 
 
@@ -2410,6 +2492,16 @@ class Handler(BaseHTTPRequestHandler):
             }
             value["ballot_rules"] = meeting_agenda.ballot_rules()
             value["can_vote"] = _meeting_opinion_can_vote(session)
+            value["can_manage_ai_settings"] = _can_manage_ai_settings(session)
+            member = _personal_ai_member(session)
+            value["can_manage_personal_ai"] = bool(member)
+            value["effective_ai"] = dict(value.get("ai") or {}, scope="shared")
+            if member:
+                own = personal_ai.settings(STORE.path.parent, member)
+                value["personal_ai"] = own
+                if own["enabled"]:
+                    value["effective_ai"] = {k: v for k, v in own.items() if k != "enabled"}
+                    value["effective_ai"]["scope"] = "personal"
             value["mcp_enabled"] = mcp_access.enabled() and session.get("auth_method") == "wallet"
             if value["mcp_enabled"] and (primary := _primary_https_origin()).startswith("https://"):
                 # The optional browser alias never changes the OAuth issuer or token audience.
@@ -2815,6 +2907,7 @@ class Handler(BaseHTTPRequestHandler):
             # loadCachedPageChunkV2 等 Notion 前端 XHR：请求体原样转发，不做会话校验
             self._proxy_notion_prefix(parsed)
             return
+        request_context = ExitStack()
         try:
             if path in {"/api/client/open", "/api/client/heartbeat", "/api/client/close"}:
                 data = self.body_json()
@@ -2876,6 +2969,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             session = self.require_auth()
             self.require_csrf(session)
+            request_context.enter_context(personal_ai.request_scope(STORE.path.parent, _personal_ai_member(session)))
             if path == "/api/execution-settings":
                 if not _can_confirm_week(session):
                     raise PermissionError("请由联络员调整执行跟进规则")
@@ -3477,49 +3571,37 @@ class Handler(BaseHTTPRequestHandler):
                 text = str(data.get("text") or "").strip()
                 if not text:
                     raise ValueError("没有可翻译内容")
-                settings = legacy.ai_settings()
-                env = load_env()
-                api_key = env.get("SPARK_KIMI_API_KEY") if settings["provider"] == "kimi" else env.get("SPARK_AI_API_KEY")
+                provider, api_key, model = legacy.ai_credentials()
                 prompt = "将下列内容在中文和英文之间互译，保持 Markdown、链接、数字和专有名词；只输出译文：\n\n" + text
-                content, error = _call_ai("translate", settings["provider"], api_key, prompt,
-                                                               settings["model"], timeout=120)
+                content, error = _call_ai("translate", provider, api_key, prompt, model, timeout=120)
                 if error:
                     raise RuntimeError(error)
                 self.json(200, {"content": content})
                 return
+            if path == "/api/settings/ai/personal":
+                self.json(200, _update_personal_ai(session, self.body_json(max_bytes=8192)))
+                return
             if path == "/api/settings/ai":
-                if session["role"] == "viewer":
-                    raise PermissionError("只读用户不能修改设置")
-                data = self.body_json()
-                provider = str(data.get("provider") or "siliconflow")
-                model = str(data.get("model") or "")
-                legacy.save_ai_preferences(provider, model)
-                key = str(data.get("api_key") or "").strip()
-                if key:
-                    from .setup import write_env
-                    env = load_env()
-                    env["SPARK_KIMI_API_KEY" if provider == "kimi" else "SPARK_AI_API_KEY"] = key
-                    write_env(env)
-                self.json(200, legacy.ai_settings())
+                self.json(200, _update_ai_settings(session, self.body_json()))
                 return
             if path == "/api/settings/local":
                 if session["role"] == "viewer":
                     raise PermissionError("只读用户不能修改运行开关")
                 data = self.body_json()
                 from .setup import write_env
-                env = load_env()
                 changed = []
                 restart_required = False
                 if "auto_notion" in data and data["auto_notion"] is not False:
                     raise ValueError("已停用 Notion 自动写入，请在同步页逐项核对并确认")
-                env["SPARK_NOTION_AUTO_EXECUTE"] = "0"
+                changes = {"SPARK_NOTION_AUTO_EXECUTE": "0"}
                 if "team_mode" in data:
                     new_mode = bool(data.get("team_mode"))
                     if new_mode != TEAM_MODE:
                         restart_required = True
-                    env["SPARK_TEAM_MODE"] = "1" if new_mode else "0"
+                    changes["SPARK_TEAM_MODE"] = "1" if new_mode else "0"
                     changed.append("team_mode")
-                write_env(env)
+                with _SETTINGS_LOCK:
+                    write_env({**load_env(), **changes})
                 STORE.audit(session["username"], "local_settings_updated", "", {"changed": changed})
                 self.json(200, {"ok": True, "changed": changed, "restart_required": restart_required,
                                 "auto_notion": False})
@@ -4037,7 +4119,7 @@ class Handler(BaseHTTPRequestHandler):
                 if mode == "ai":
                     if len(text) > 8000 and data.get("allow_partial") is not True:
                         raise ValueError(f"原文共 {len(text)} 字，AI 单次最多解析 8000 字。请分段、使用正则解析全文或明确同意只解析前 8000 字。")
-                    provider, api_key, _model = legacy.ai_credentials()
+                    provider, api_key, model = legacy.ai_credentials()
                     if not api_key:
                         raise RuntimeError("未配置 AI API Key，请先在设置中配置")
                     prompt = (
@@ -4052,8 +4134,7 @@ class Handler(BaseHTTPRequestHandler):
                         f"会议记录：\n{text[:8000]}\n\n"
                         "请只返回JSON，不要解释。"
                     )
-                    content, error = _call_ai("meeting_parse", provider, api_key, prompt,
-                                                                  "deepseek-ai/DeepSeek-V4-Flash", timeout=120)
+                    content, error = _call_ai("meeting_parse", provider, api_key, prompt, model, timeout=120)
                     if error:
                         raise RuntimeError(error)
                     match = re.search(r"\{.*\}", content or "", re.DOTALL)
@@ -4110,6 +4191,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json(502, {"error": f"链上数据访问失败: {exc}"})
         except PermissionError as exc:
             self.json(403, {"error": str(exc)})
+        except minutes_authority.ConfirmationRequired as exc:
+            self.json(409, {"error": str(exc), "minutes_confirmation": exc.details})
         except review_suggestions.ConfirmAmount as exc:
             self.json(409, {"error": str(exc), "usd_change": exc.change})
         except (PhraseConflict, ReviewConflict) as exc:
@@ -4123,6 +4206,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             traceback.print_exc()
             self.json(500, {"error": str(exc)})
+        finally:
+            request_context.close()
 
     def do_DELETE(self) -> None:
         path = urllib.parse.urlparse(self.path).path
