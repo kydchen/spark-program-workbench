@@ -2038,6 +2038,31 @@ def _disabled_integration(path):
         or (not path.startswith("/api/") and is_notion_page_path(path)))
 
 
+def _fund_review_payload(raw):
+    """Reject ambiguous fields before handing an authenticated review to the recorder."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("重复字段")
+        return obj
+
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    required = {"revision", "issue_id", "action", "reason"}
+    if (not isinstance(data, dict) or not required <= data.keys() <= required | {"evidence"}
+            or not all(isinstance(v, str) for v in data.values())):
+        raise ValueError("复核字段无效")
+    if not all(re.fullmatch("[a-f0-9]{64}", data[k]) for k in ("revision", "issue_id")):
+        raise ValueError("复核编号或版本无效")
+    data.setdefault("evidence", "")
+    if (data["action"] not in {"confirm", "dispute", "supplement", "reopen"}
+            or not data["reason"].strip()
+            or (data["action"] in {"confirm", "supplement"} and not data["evidence"].strip())
+            or any(len(data[k]) > 500 or re.search(r"[\x00\ud800-\udfff]", data[k])
+                   for k in ("reason", "evidence"))):
+        raise ValueError("复核操作、理由或凭证无效")
+    return data
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "SparkWorkbench/1.0"
 
@@ -2353,6 +2378,50 @@ class Handler(BaseHTTPRequestHandler):
         if not supplied or not secrets.compare_digest(supplied, session["csrf_token"]):
             raise PermissionError("CSRF 校验失败")
 
+    def _serve_fund_reviews(self, parsed, *, write=False):
+        from . import fund_review
+        try:
+            session = self.require_auth() if write else self._session()
+            if not session or self._guest_session():
+                self.json(403 if write else 401, {"error": "请先登录工作台"})
+                return
+            if not _committee_access(session):
+                self.json(403, {"error": "仅限委员会成员复核资金记录"})
+                return
+            if write:
+                self.require_csrf(session)
+            if parsed.params or parsed.fragment or (write and parsed.query):
+                self.json(400, {"error": "复核接口参数无效"})
+                return
+            if write:
+                if self.headers.get("Content-Type", "").partition(";")[0].strip().lower() != "application/json":
+                    self.json(415, {"error": "请使用 application/json"})
+                    return
+                try:
+                    data = _fund_review_payload(self.body_bytes(16000, "复核请求"))
+                except (ValueError, RecursionError):
+                    self.json(400, {"error": "请核对复核版本、事项、操作、理由和凭证"})
+                    return
+                result = fund_review.record(STORE, actor=session["username"], **data)
+            else:
+                topic = ""
+                if parsed.query:
+                    match = re.fullmatch(r"topic_id=([1-9][0-9]{0,17})", parsed.query)
+                    if not match:
+                        self.json(400, {"error": "请仅指定一个有效的主题编号，或不带参数读取整批复核"})
+                        return
+                    topic = match[1]
+                with STORE.read_snapshot() as conn:
+                    result = fund_review.view(conn, topic=topic)
+        except fund_review.Conflict as exc:
+            self.json(409, {"error": str(exc)})
+        except fund_review.Invalid as exc:
+            self.json(400, {"error": str(exc)})
+        except (ValueError, KeyError, TypeError, sqlite3.Error):
+            self.json(503, {"error": "资金复核资料校验失败，请核对备份", "recovery_required": True})
+        else:
+            self.json(200, result)
+
     def _serve_committee(self, parsed, session, *, panel):
         """Both clients opt in explicitly. The caller has already checked its own session gate."""
         is_detail = parsed.path.endswith("/detail")
@@ -2504,6 +2573,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.json(200, _tracking_view(project_tracking.load(), session))
             return
+        if path == "/api/funds/reviews":
+            return self._serve_fund_reviews(parsed)
         if path == "/api/funds/ledger":
             session = self._session()
             if not session or self._guest_session():
@@ -3044,6 +3115,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise PermissionError("登录未通过：访问密钥无效、已使用、已过期或已撤销。")
                 self._login_response(user["username"], secure=secure)
                 return
+            if path == "/api/funds/reviews":
+                return self._serve_fund_reviews(parsed, write=True)
             session = self.require_auth()
             self.require_csrf(session)
             request_context.enter_context(personal_ai.request_scope(STORE.path.parent, _personal_ai_member(session)))
