@@ -643,6 +643,13 @@ details.review-evidence-card>summary{cursor:pointer;color:var(--blue)}
 .mi-update small,.mi-update a,.mi-item>small{display:block;margin-top:4px}
 .mi-update a{font-size:12px}
 
+#personalAISettings[hidden]{display:none}
+#personalAISettings p,#aiSettingsHint{line-height:1.6;font-size:14px;overflow-wrap:anywhere}
+#personalAISettings .inline-check{color:var(--text);font-size:14px}
+#personalEnabled{accent-color:var(--green)}
+#effectiveAIStatus{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;color:var(--green)}
+#effectiveAIStatus.aiError{color:var(--red)}
+
 /* Wallet-only committee delegation and private suggestions. */
 #aiAccess[hidden],#aiInbox[hidden],#aiDialog:not([open]){display:none}
 #aiAccess code,#aiDialog{overflow-wrap:anywhere}
