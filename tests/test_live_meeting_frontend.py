@@ -62,7 +62,7 @@ class MeetingUI(unittest.TestCase):
                    transcript="旧转写", ai_summary="旧摘要")
         p.add_script_tag(path=STATIC / "weekly_minutes.js")
         p.evaluate("""meetings=>{
-          state={session:{role:'operator'},meetings};
+          state={session:{role:'operator'},can_confirm_week:true,meetings};
           $('#view-overview').classList.remove('active');
           $('#view-meetings').classList.add('active');
           renderMeetings();

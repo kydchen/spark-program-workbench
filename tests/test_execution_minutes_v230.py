@@ -230,7 +230,7 @@ class ExecutionEditHTTP(TestCase):
                                     [], http.server.utcnow())
         endpoint = "/api/weekly-minutes/edit"
         payload = dict(f.ref(f.rows()[TOPIC]), week=WEEK, **PAID)
-        self.assertEqual(f.call(endpoint, payload)[0], 200)
+        self.assertEqual(f.submit_offline(endpoint, payload)[0], 200)
         row = f.rows()[TOPIC]
         self.assertEqual(row["payout_ckb"], "1600")
         self.assertEqual(f.call(endpoint, payload)[0], 409)

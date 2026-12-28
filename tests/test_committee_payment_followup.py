@@ -24,11 +24,12 @@ class PaymentFollowup(unittest.TestCase):
         self.enterContext(patch.object(server, "_pre_review_decisions", return_value=[]))
         self.enterContext(patch.object(server.mcp_access, "enabled", return_value=False))
 
-    def prepare(self, *, separate=False, decision="通过评审", funding_action=""):
+    def prepare(self, *, separate=False, decision="通过评审", funding_action="", request=None, publish=True):
         """Record a local #8 association, then sync a courtesy at #9. No Talk calls."""
         title = "示例项目 · 阶段交付"
         opening = "示例提案，分阶段交付。"
-        request = "请验收 M1。" if separate else "请验收 M1 并拨付第二笔资金。"
+        if request is None:
+            request = "请验收 M1。" if separate else "请验收 M1 并拨付第二笔资金。"
         posts = [requests.post(1, opening)]
         if separate:
             posts.extend([requests.post(5, "请发放第二笔款。"), requests.post(6, "请对项目进行最终验收。")])
@@ -46,6 +47,8 @@ class PaymentFollowup(unittest.TestCase):
                 server._sync_agenda(cache)
 
         sync(7, request)
+        if not publish:
+            return
         resolution = dict(request_floor="7", decision=decision, review_scene="milestone",
                           funding_action=funding_action)
         draft = self.store.save_review_draft("900", title, "", "reply", "PRIVATE_BODY",
@@ -65,6 +68,51 @@ class PaymentFollowup(unittest.TestCase):
     def snapshot(self):
         return [self.store.query("SELECT * FROM " + table) for table in (
             "agenda_rounds", "meeting_opinions", "review_drafts", "review_draft_reviews", "meta", "audit_events")]
+
+    def assert_open_payment(self, detail, phrase, matters):
+        execution = detail["execution"]
+        self.assertTrue(execution["needs_reply"] and execution["payment_requested"])
+        self.assertEqual(execution["request_floor"], 7)
+        item, = execution["review_items"]
+        self.assertEqual((item["floor"], item["matters"]), (7, matters))
+        payment, = [row for row in detail["focus"]["funds"] if row["label"] == "本次申请"]
+        self.assertEqual(payment["floor"], 7)
+        for text in (execution["primary_summary"], item["summary"], payment["value"]):
+            self.assertIn(phrase, text)
+        # A requested amount is not an approval or a payment.
+        for key in ("approved_ckb", "paid_ckb"):
+            self.assertIsNone(detail["funds"][key])
+
+    def test_combined_request_before_review_preserves_both_matters_and_full_amount(self):
+        self.prepare(request="请验收本阶段，并按原约定拨付 30,000 CKB", publish=False)
+        before = self.snapshot()
+        detail = self.read(DETAIL + "900")
+        self.assert_open_payment(detail, "按原约定拨付 30,000 CKB", {"review": "open", "payment": "open"})
+        self.assertIn("请验收本阶段", detail["execution"]["primary_summary"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_combined_request_after_review_retains_only_original_floor_payment(self):
+        self.prepare(request="请验收本阶段，并按原约定拨付 30,000 CKB")
+        before = self.snapshot()
+        detail = self.read(DETAIL + "900")
+        self.assert_open_payment(detail, "按原约定拨付 30,000 CKB", {"review": "handled", "payment": "open"})
+        self.assertEqual((detail["floor"], detail["execution"]["review_items"][0]["review_reply_floor"]), (9, 8))
+        tasks = self.read(HOME)["tasks"]
+        row, = tasks["followup"]
+        self.assertEqual((row["followup_kind"], row["focus"]["floor"]), ("payment", 7))
+        matter, = row["focus"]["matters"]
+        self.assertEqual((matter["kind"], matter["status"], matter["review_reply_floor"]), ("payment", "open", 8))
+        for excerpt in (row["focus"]["excerpt"], matter["excerpt"]):
+            self.assertIn("按原约定拨付 30,000 CKB", excerpt)
+        self.assertFalse(tasks["vote"] or tasks["waiting"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_single_payment_detail_keeps_thousands_separator_and_currency(self):
+        request = "申请发放 20,000 CKB"
+        self.prepare(request=request, publish=False)
+        before = self.snapshot()
+        self.assert_open_payment(self.read(DETAIL + "900"), request, {"payment": "open"})
+        self.assertEqual(self.snapshot(), before)
 
     def test_only_liaison_sees_open_payment_after_linking_review_and_courtesy(self):
         self.prepare()
