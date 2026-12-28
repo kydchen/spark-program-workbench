@@ -342,10 +342,8 @@ def main():
         for key in list(os.environ):
             if key.upper().startswith(("SPARK_", "NOTION_", "RAILWAY_", "GEMINI_", "KIMI_")):
                 del os.environ[key]
-        os.environ.update(SPARK_DATA_DIR=home, SPARK_TEAM_MODE="1", SPARK_NOTION_AUTO_EXECUTE="0")
+        os.environ.update(SPARK_DATA_DIR=home, SPARK_TEAM_MODE="1", SPARK_NOTION_AUTO_EXECUTE="0", SPARK_NOTION_MODE="off")
         sys.addaudithook(_offline)
-        from spark_web import config
-        config.load_workspace_config = lambda: {}
         from spark_web import server
         server.TEAM_MODE = True
         _seed(server)
