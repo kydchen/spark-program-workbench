@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from . import agenda_rounds, mcp_access, live_meeting, notice_scope, payment_edits, settlement, voice_vocabulary, task_archive
-from .config import DATA_PATH, DB_PATH
+from .config import DATA_PATH, DB_PATH, NOTION_ENABLED
 from .meeting_agenda import week_start, VOTING_MEMBERS
 from .review_basis import clean_basis_markers, refresh_evidence_status
 from . import draft_archive, publication_work
@@ -352,6 +352,11 @@ class Store:
         conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=30000")
+        if not NOTION_ENABLED:
+            # This connection alone hides retired integration-only tasks. The
+            # durable view, history, task IDs and original done flags stay intact.
+            conn.execute("""CREATE TEMP VIEW active_tasks AS SELECT * FROM main.active_tasks
+                            WHERE COALESCE(automation_step,'') NOT IN ('dashboard','fund_pool','project_list')""")
         return conn
 
     def _init(self) -> None:
@@ -539,6 +544,7 @@ class Store:
             agenda_rounds.archive(conn,topic,week,info,utcnow(),"重新评审")
             info.update(handled_posts=posts,restarted_by=actor)
             agenda_rounds.write(conn,topic,week,info)
+            self.audit_in(conn, actor, "agenda_round_started", topic, {"week": week})
 
     def meeting_opinion_weeks(self) -> list[str]:
         with self.read_snapshot() as conn:
@@ -561,8 +567,10 @@ class Store:
 
     def save_meeting_opinion(self, topic_id: str, week: str, username: str, decision: str | None, note: str,
                              *, agenda_title: str = "", round_number=None, guard=None, review_scene="", budget="",
-                             budget_basis="") -> str:
+                             budget_basis="", audit_vote=False) -> str:
         from .business_records import record
+        from .meeting_agenda import OPINION_GROUP
+        note_only = decision is None
         with self.transaction() as conn:
             if guard:
                 guard(conn)
@@ -593,6 +601,11 @@ class Store:
                          (topic_id, week, username, decision, note, utcnow()))
             review_reconcile.changed_vote(conn,topic_id,week)
             record(conn, topic_id, week, utcnow(), agenda_title)
+            # MCP confirmations already record their own grant-scoped event in guard().
+            if audit_vote:
+                self.audit_in(conn, username, "meeting_opinion_saved", topic_id, {
+                    "week": week, "number": round_number, "decision": decision,
+                    "counted_as": OPINION_GROUP.get(decision, ""), "note_only": note_only})
             return decision
 
     def review_regeneration_guard(self, topic_id: str, template: str, signer_account: str = "",
@@ -1534,6 +1547,8 @@ class Store:
         return count
 
     def create_task(self, value: dict) -> dict:
+        if not NOTION_ENABLED and (value.get("automation_step") or value.get("verification_gated")):
+            raise PermissionError("普通任务不能指定自动化步骤")
         now = utcnow()
         with self.transaction() as conn:
             cursor = conn.execute("""INSERT INTO tasks
@@ -1811,6 +1826,9 @@ class Store:
                         base.pop("pre_review_" + field, None)
                 mirrored_tasks.append(base)
             data["tasks"] = mirrored_tasks
+            if not NOTION_ENABLED:
+                legacy._atomic_json(DATA_PATH, data)
+                return
             rows = self.query("""SELECT j.topic_id,s.step,s.status,s.remote_ids_json,s.verified_at
                 FROM sync_jobs j JOIN sync_steps s USING(idempotency_key)
                 WHERE s.step IN ('project_list','fund_pool')""")
@@ -1844,6 +1862,12 @@ class Store:
             tasks = [dict(row) for row in conn.execute(
                 "SELECT * FROM active_tasks ORDER BY done, created_at DESC, id DESC")]
             archived_tasks = task_archive.archived(conn)
+        if not NOTION_ENABLED:
+            for task in tasks:
+                if task.get("automation_step") == "contacts":
+                    task.update(link="", type="项目联络")
+            return {"tasks": tasks, "archived_tasks": archived_tasks, "jobs": [],
+                    "projects": self.query("SELECT * FROM projects ORDER BY updated_at DESC")}
         jobs = self.query("SELECT * FROM sync_jobs ORDER BY updated_at DESC")
         steps = self.query("SELECT * FROM sync_steps ORDER BY idempotency_key, step")
         grouped: dict[str, list[dict]] = {}

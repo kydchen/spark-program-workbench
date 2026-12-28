@@ -24,13 +24,30 @@ _PROMOTION = re.compile(r"推广|宣传|转发|征集.{0,12}反馈|\b(?:promote|
 _CONDITIONAL = re.compile(r"(?:可以|考虑).{0,12}(?:转发|推广|宣传)|\b(?:may|could|can)\s+(?:consider\s+)?(?:help(?:ing)? (?:to )?)?(?:forward|promote|share)\b", re.I)
 
 
+# A quoted node-to-node demo command may contain both "Ask" and "payment".
+# Only strip that self-contained example, never a following funding request.
+_NODE_DEMO = re.compile(
+    r'^[ \t]*Ask:[ \t]*["“](?:start|run|launch) (?:a )?Fiber with [0-9]+ nodes?(?: in a line)? and '
+    r'\bsend a (?:multi-hop )?payment from node [0-9]+ to node [0-9]+\.?["”][ \t]*$',
+    re.I | re.M)
+
+
+def display_excerpt(text):
+    """Drop a separate demo prefix in old summaries without rewriting stored facts."""
+    first, separator, rest = text.partition(" · ")
+    if separator and rest.strip() and _NODE_DEMO.fullmatch(first):
+        return rest.strip()
+    return text
+
+
 def prose(text):
-    """Ignore only local UI punctuation and explicit in-paragraph self-answers."""
+    """Ignore quoted node demos, local UI punctuation and explicit self-answers."""
     def prompt(match):
         if _DIRECT.search(match[1]):
             return match[0]
         return match[0].replace(match[1], match[1][:-1])
     text = re.sub(r"(?<=\[\])\?(?=\s*\|)", "", text)
+    text = _NODE_DEMO.sub("", text)
     text = _PROMPT.sub(prompt, text)
     return _SELF_ANSWER.sub(lambda m: m[0] if _DIRECT.search(m[0]) else m[0][:-1], text)
 

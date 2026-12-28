@@ -51,7 +51,7 @@ def _pre_reviews(conn):
 
 def snapshot(conn):
     """Internal only. Same cached inputs, voting rules, order and draft gates as the web page."""
-    meetings = [dict(m) for m in legacy.load_data().get("meetings", []) if isinstance(m, dict)]
+    meetings = [dict(m) for m in legacy.decision_meetings(conn) if isinstance(m, dict)]
     records = business_records.project(None, meetings, _pre_reviews(conn), project_tracking.load(),
                                        connection=conn, board=legacy.load_cache(), current_week=mcp_tools.current())
     groups = minutes_view.build(meetings, records, memos=minutes_edit.memos(conn))

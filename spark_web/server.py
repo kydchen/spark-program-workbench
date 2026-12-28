@@ -11,17 +11,18 @@ import re
 import secrets
 import shutil
 import threading
+import sqlite3
 import time
 import traceback
 import urllib.parse
 import webbrowser
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import approval_notice, first_payment, grant_quote, liaison_corpus, mcp_access
-from .config import AUTO_NOTION, BUILD_VERSION, DATA_DIR, DISPLAY_HOST, HOST, NOTION_TOKEN, PORT, ROOT, SESSION_SECRET, TEAM_MODE, load_workspace_config, load_env, setting_bool
+from .config import NOTION_ENABLED, AUTO_NOTION, BUILD_VERSION, DATA_DIR, DISPLAY_HOST, HOST, NOTION_TOKEN, PORT, ROOT, SESSION_SECRET, TEAM_MODE, load_workspace_config, load_env, setting_bool
 from . import access_codes, ai_usage, chain, backups, draft_situations, template_catalog, drafting_characters, role_reply_templates
 from .forum import (ai_json, extract_completion, extract_new_project, extract_weekly_update,
                     fetch_topic, normalized_posts)
@@ -127,6 +128,7 @@ funding_amount/total_funding 用帖子原文的数字与币种；wallet 是 CKB 
 STATIC = Path(__file__).resolve().parent / "static"
 WORKSPACE = load_workspace_config()
 STORE = Store()
+_RECOVERY_REQUIRED = False
 try:
     legacy.recover_meeting_journal(STORE)
 except (legacy.DataFileError, OSError) as exc:
@@ -157,13 +159,17 @@ def _committee_talk_name(value: str | None) -> str:
     return (value or "").strip().removeprefix("@").casefold()
 
 
-def _can_manage_ai_settings(session: dict) -> bool:
+def _committee_access(session: dict) -> bool:
     role = session.get("role")
     if not TEAM_MODE:
         return role == "administrator"  # Only a direct local request gets this session.
     # Shared configuration does not grant voting or minutes privileges.
     return (role in {"operator", "approver", "administrator"}
             and _committee_talk_name(session.get("forum_username")) in legacy.COMMITTEE_MEMBERS)
+
+
+def _can_manage_ai_settings(session: dict) -> bool:
+    return _committee_access(session)
 
 
 def _personal_ai_member(session: dict) -> str | None:
@@ -472,13 +478,14 @@ def _agenda_decision(row: dict) -> dict:
     return record
 
 
-def _pre_review_decisions(topic_id: str = "") -> list[dict]:
+def _pre_review_decisions(topic_id: str = "", *, connection=None) -> list[dict]:
+    query = connection.execute if connection is not None else STORE.query
     prefix = PRE_REVIEW_META_PREFIX
     if topic_id:
-        rows = STORE.query("SELECT key,value FROM meta WHERE key=? OR key GLOB ? ORDER BY key",
+        rows = query("SELECT key,value FROM meta WHERE key=? OR key GLOB ? ORDER BY key",
                            (prefix + topic_id, prefix + "????-??-??:" + topic_id))
     else:
-        rows = STORE.query("SELECT key,value FROM meta WHERE key GLOB ? ORDER BY key", (prefix + "*",))
+        rows = query("SELECT key,value FROM meta WHERE key GLOB ? ORDER BY key", (prefix + "*",))
     records = {}
     for row in rows:
         record = _agenda_decision(row)
@@ -790,11 +797,16 @@ def _meeting_opinion_can_vote(session: dict) -> bool:
     return _committee_talk_name(session.get("forum_username")) in meeting_agenda.VOTING_MEMBERS
 
 
-def _records(*, connection=None):
-    meetings = [dict(m) for m in legacy.load_data().get("meetings", []) if isinstance(m, dict)]
+def _records(*, connection=None, tracking=None, board=None):
+    if connection is None:
+        with STORE.read_snapshot() as conn:
+            return _records(connection=conn, tracking=tracking, board=board)
+    meetings = legacy.decision_meetings(connection)
     versions = minutes_edit.revisions(meetings)
-    records = business_records.project(STORE, meetings, _pre_review_decisions(), project_tracking.load(),
-                                       connection=connection, board=legacy.load_cache(), current_week=_meeting_week(None))
+    records = business_records.project(STORE, meetings, _pre_review_decisions(connection=connection),
+                                       project_tracking.load() if tracking is None else tracking,
+                                       connection=connection, board=legacy.load_cache() if board is None else board,
+                                       current_week=_meeting_week(None))
     return {"records": records, "meetings": meetings, **versions}
 
 
@@ -803,8 +815,8 @@ def _can_confirm_week(session):
         not TEAM_MODE or _committee_talk_name(session.get("forum_username")) == "xingtianchunyan")
 
 
-def _tracking_view(snapshot, session, board=None):
-    with STORE.read_snapshot() as conn:
+def _tracking_view(snapshot, session, board=None, *, connection=None):
+    with (STORE.read_snapshot() if connection is None else nullcontext(connection)) as conn:
         return tracking_review.preview(snapshot, legacy.load_cache() if board is None else board,
                                        can_review=session["role"] in {"operator", "administrator"},
                                        conn=conn, week=_meeting_week(None))
@@ -837,11 +849,11 @@ def _live_view(value):
     return value
 
 
-def _include_weeks(value, session):
-    with STORE.read_snapshot() as conn:
+def _include_weeks(value, session, *, connection=None):
+    with (STORE.read_snapshot() if connection is None else nullcontext(connection)) as conn:
         value["weeks"] = minutes_view.build(value["meetings"], value["records"], memos=minutes_edit.memos(conn))
+        value["agenda"] = _current_agenda(value["meetings"], connection=conn)
     value["can_confirm_week"] = _can_confirm_week(session)
-    value["agenda"] = _current_agenda(value["meetings"])
     return value
 
 
@@ -1050,8 +1062,8 @@ def _week_action(session, data, *, preview):
             minutes_view.prepare_legacy_round(conn, row, week)
         result = weekly_minutes.confirm(conn, row["topic_id"], week, _meeting_opinion_identity(session),
                                         data, utcnow())
-    STORE.audit(session["username"], "weekly_minutes_confirmed", row["topic_id"],
-                {"week": week, "decision": result["decision"]})
+        STORE.audit_in(conn, session["username"], "weekly_minutes_confirmed", row["topic_id"],
+                       {"week": week, "decision": result["decision"]})
     return {"resolution": result}
 
 
@@ -1221,9 +1233,9 @@ def _live_week():
         return review_calendar.live_week(conn, _meeting_week(None))
 
 
-def _current_agenda(meetings=None):
+def _current_agenda(meetings=None, *, connection=None):
     source = _agenda_sources(_meeting_week(None))
-    with STORE.read_snapshot() as conn:
+    with (STORE.read_snapshot() if connection is None else nullcontext(connection)) as conn:
         agenda = source.project(conn, *agenda_rounds.weekly_context(conn, source.week), meetings=meetings)
         return review_calendar.attach(conn, agenda, utcnow())
 
@@ -1274,7 +1286,7 @@ def _sync_agenda(refreshed):
 
 def _scene_edit(conn, topic, week, current, info, execution, now):
     return async_scene.control(conn, topic, week, current, now, info, execution,
-                               legacy.load_data().get("meetings", []),
+                               legacy.decision_meetings(conn),
                                (legacy.load_cache() or {}).get("classified") or {})
 
 
@@ -1332,8 +1344,8 @@ def _review_panel(session, *, structured=False):
     weekly = list(source.weekly.values())
     notes = {str(row["topic_id"]): "\n".join(e["summary"] for e in row.get("entries", []) if e.get("summary"))
              for row in weekly if row["bucket"] in live_meeting.BUCKETS}
-    meetings = legacy.load_data().get("meetings", [])
     with STORE.read_snapshot() as conn:
+        meetings = legacy.decision_meetings(conn)
         opinions, rounds = agenda_rounds.weekly_context(conn, week)
         agenda = source.project(conn, opinions, rounds, meetings=meetings)
         review_calendar.attach(conn, agenda, utcnow())
@@ -1411,8 +1423,8 @@ def _proposal_detail(session, topic, *, structured=False):
     weekly = _weekly_agenda(week, board)
     cached = weekly_roster.current_agenda(week, legacy.meeting_items_get(refresh_if_empty=False) or {})
     pre = _pre_review_decisions(topic)
-    meetings = [dict(m) for m in legacy.load_data().get("meetings", []) if isinstance(m, dict)]
     with STORE.read_snapshot() as conn:
+        meetings = legacy.decision_meetings(conn)
         snapshot = project_tracking.load()
         records = business_records.project(STORE, list(meetings), pre, snapshot,
                                            connection=conn, board=board, current_week=week)
@@ -1560,6 +1572,8 @@ def tracker_module():
 
 
 def automation() -> NotionAutomation:
+    if not NOTION_ENABLED:
+        raise PermissionError("已停用 Notion 集成")
     return NotionAutomation(NotionClient(NOTION_TOKEN, WORKSPACE["api_version"]), STORE, WORKSPACE)
 
 
@@ -1594,7 +1608,7 @@ def quick_links() -> dict[str, str]:
         values.update(tracker_module().QUICK_LINKS)
     except Exception:
         pass
-    return values
+    return values if NOTION_ENABLED else {k: v for k, v in values.items() if "notion." not in str(v).lower()}
 
 
 # ===== Notion 本地反向代理 =====
@@ -1705,6 +1719,8 @@ def enrich_jobs_state(state: dict) -> dict:
       兄弟任务，本作业即视为 stale（已被覆盖，无需再执行）。
     - status='ignored' 的作业不再返回（用户手动忽略）。
     """
+    if not NOTION_ENABLED:
+        return dict(state, jobs=[])
     projects = {str(row["topic_id"]): row for row in state.get("projects") or []}
     posts = _board_posts()
     # Older topic-list snapshots used the last responder as "author".
@@ -1888,7 +1904,7 @@ def _classify_board(board, result):
 
 
 def _sync_board(actor, board, result):
-    with refresh_policy(lambda: False), notion_confirmation.exclusive(STORE):
+    with refresh_policy(lambda: False), (notion_confirmation.exclusive(STORE) if NOTION_ENABLED else nullcontext()):
         classified = board["classified"]
         result["scanned"] = len(legacy.timeline(board))
         if result.get("ai_classified"):
@@ -1911,99 +1927,115 @@ def _sync_board(actor, board, result):
         def proposal_post(post: dict) -> bool:
             return not project_tracking._related_whitelist_status(
                 post, str(whitelist.get(str(post.get("id"))) or ""))
-        if not seeded:
-            preexisting = {row["topic_id"] for row in STORE.query("SELECT topic_id FROM projects")}
-            for bucket, lifecycle in states.items():
-                for post in classified.get(bucket, []):
-                    if not proposal_post(post):
-                        continue
-                    topic_id = str(post["id"])
-                    if topic_id not in preexisting:
-                        STORE.upsert_project(topic_id, post.get("title", ""), post.get("url", ""),
-                                             lifecycle, int(post.get("posts_count") or 0))
-            STORE.set_meta("board_seeded_v1", utcnow())
-            STORE.audit(actor, "board_seeded", "nervos_talk", {"projects": len(STORE.query('SELECT * FROM projects'))})
-            result["seeded"] = True
-
-        agenda_topics = {}
-        in_progress_posts = {str(p["id"]): p for p in classified.get("in_progress", []) if proposal_post(p)}
-        for topic_id, post in in_progress_posts.items():
-            existing = STORE.query("SELECT * FROM projects WHERE topic_id=?", (topic_id,))
-            is_new = STORE.upsert_project(topic_id, post.get("title", ""), post.get("url", ""),
-                                          "in_progress", int(post.get("posts_count") or 0) if not existing else 0)
-            if is_new:
-                STORE.create_workflow_tasks(topic_id, post.get("title", ""), quick_links())
-                key = STORE.queue_job(topic_id, "in_progress")
-                try:
-                    topic = fetch_topic(topic_id)
-                    agenda_topics[topic_id] = topic
-                    with ai_usage.operation("notion_new_project"):
-                        payload = enrich_notion_payload("new-project", extract_new_project(topic))
-                    STORE.set_job_payload(key, payload)
-                    STORE.set_job_status(key, "ready", "已提取入库数据，请核对后手动确认")
-                    STORE.advance_forum_cursor(topic_id, max((p.get("post_number", 0) for p in topic.get("post_stream", {}).get("posts", [])), default=0))
-                    result["new_projects"].append(topic_id)
-                except Exception as exc:
-                    STORE.set_job_status(key, "needs_input", str(exc))
-                    result["errors"].append(f"{topic_id}: {exc}")
-            else:
-                project = existing[0]
-                # Pending onboarding is a review item, not a replay queue. A
-                # later reply still deserves its own distinct weekly review.
-                cursor = int(project.get("last_forum_post_number") or 0)
-                if max(int(post.get("posts_count") or 0), int(post.get("highest_post_number") or 0)) > cursor:
-                    try:
-                        topic = fetch_topic(topic_id)
-                        agenda_topics[topic_id] = topic
-                        _sync_weekly(project, topic, result)
-                    except Exception as exc:
-                        result["errors"].append(f"weekly {topic_id}: {exc}")
-
-        for bucket in ("completion", "closure"):
-            target_status = WORKSPACE["select_values"]["completed" if bucket == "completion" else "shutdown"]
-            for post in classified.get(bucket, []):
-                if not proposal_post(post):
-                    continue
-                topic_id = str(post["id"])
-                title = post.get("title", "")
-                # 结项公告/报告/公示类帖子不是项目主帖，不建结项页
-                if re.search(r"completion report|结项报告|announcement|公示|spotlight|专访|termination", title, re.I):
-                    continue
-                existing = STORE.query("SELECT * FROM projects WHERE topic_id=?", (topic_id,))
-                if not existing:
-                    STORE.upsert_project(topic_id, title, post.get("url", ""), bucket,
-                                         int(post.get("posts_count") or 0))
-                    continue
-                # Never overwrite corrections, prior failures or confirmations.
-                if STORE.query("SELECT 1 FROM sync_jobs WHERE topic_id=? AND workflow=? LIMIT 1",
-                               (topic_id, bucket)):
-                    continue
-                key = STORE.queue_job(topic_id, bucket)
-                try:
-                    topic = fetch_topic(topic_id)
-                    base = _base_payload(topic_id)
-                    payload = _cached_sync_extraction("notion_completion", topic_id, topic, (base, target_status), extract_completion)
-                    missing = [name for name in REQUIRED_COMPLETION if not payload.get(name)]
-                    if missing:
-                        try:
-                            extra = _cached_sync_extraction("notion_completion_supplement", topic_id, topic, (missing,), _extract_from_posts)
-                            for name, value in extra.items():
-                                if not payload.get(name) and value not in (None, "", []):
-                                    payload[name] = value
-                        except Exception as exc:
-                            result["errors"].append(f"{bucket} {topic_id} 补充提取失败: {exc}")
-                    STORE.set_job_payload(key, payload)
-                    STORE.set_job_status(key, "ready", "已提取结项数据，请核对后手动确认")
-                    result["transitions"].append(topic_id)
-                except Exception as exc:
-                    STORE.set_job_status(key, "needs_input", str(exc))
-                    result["errors"].append(f"{bucket} {topic_id}: {exc}")
-        _sync_scanned_agenda(board, agenda_topics, result)
+        if NOTION_ENABLED:
+            _legacy_sync(actor, board, result, classified, proposal_post, states, seeded)
+        else:
+            from .independent_scan import scan
+            scan(STORE, board, result, proposal_post, fetch_topic, utcnow)
         STORE.audit(actor, "board_refreshed", "nervos_talk", result)
         result["board_counts"] = {
             "pre_review": len((classified.get("spark_program") or {}).get("pre_review", [])),
             **{name: len(classified.get(name, [])) for name in ("submitted", "pending", "in_progress", "rejection", "completion", "closure")},
         }
+
+
+def _legacy_sync(actor, board, result, classified, proposal_post, states, seeded):
+    if not seeded:
+        preexisting = {row["topic_id"] for row in STORE.query("SELECT topic_id FROM projects")}
+        for bucket, lifecycle in states.items():
+            for post in classified.get(bucket, []):
+                if not proposal_post(post):
+                    continue
+                topic_id = str(post["id"])
+                if topic_id not in preexisting:
+                    STORE.upsert_project(topic_id, post.get("title", ""), post.get("url", ""),
+                                         lifecycle, int(post.get("posts_count") or 0))
+        STORE.set_meta("board_seeded_v1", utcnow())
+        STORE.audit(actor, "board_seeded", "nervos_talk", {"projects": len(STORE.query('SELECT * FROM projects'))})
+        result["seeded"] = True
+
+    agenda_topics = {}
+    in_progress_posts = {str(p["id"]): p for p in classified.get("in_progress", []) if proposal_post(p)}
+    for topic_id, post in in_progress_posts.items():
+        existing = STORE.query("SELECT * FROM projects WHERE topic_id=?", (topic_id,))
+        is_new = STORE.upsert_project(topic_id, post.get("title", ""), post.get("url", ""),
+                                      "in_progress", int(post.get("posts_count") or 0) if not existing else 0)
+        if is_new:
+            STORE.create_workflow_tasks(topic_id, post.get("title", ""), quick_links())
+            key = STORE.queue_job(topic_id, "in_progress")
+            try:
+                topic = fetch_topic(topic_id)
+                agenda_topics[topic_id] = topic
+                with ai_usage.operation("notion_new_project"):
+                    payload = enrich_notion_payload("new-project", extract_new_project(topic))
+                STORE.set_job_payload(key, payload)
+                STORE.set_job_status(key, "ready", "已提取入库数据，请核对后手动确认")
+                STORE.advance_forum_cursor(topic_id, max((p.get("post_number", 0) for p in topic.get("post_stream", {}).get("posts", [])), default=0))
+                result["new_projects"].append(topic_id)
+            except Exception as exc:
+                STORE.set_job_status(key, "needs_input", str(exc))
+                result["errors"].append(f"{topic_id}: {exc}")
+        else:
+            project = existing[0]
+            # Pending onboarding is a review item, not a replay queue. A
+            # later reply still deserves its own distinct weekly review.
+            cursor = int(project.get("last_forum_post_number") or 0)
+            if max(int(post.get("posts_count") or 0), int(post.get("highest_post_number") or 0)) > cursor:
+                try:
+                    topic = fetch_topic(topic_id)
+                    agenda_topics[topic_id] = topic
+                    _sync_weekly(project, topic, result)
+                except Exception as exc:
+                    result["errors"].append(f"weekly {topic_id}: {exc}")
+
+    for bucket in ("completion", "closure"):
+        target_status = WORKSPACE["select_values"]["completed" if bucket == "completion" else "shutdown"]
+        for post in classified.get(bucket, []):
+            if not proposal_post(post):
+                continue
+            topic_id = str(post["id"])
+            title = post.get("title", "")
+            # 结项公告/报告/公示类帖子不是项目主帖，不建结项页
+            if re.search(r"completion report|结项报告|announcement|公示|spotlight|专访|termination", title, re.I):
+                continue
+            existing = STORE.query("SELECT * FROM projects WHERE topic_id=?", (topic_id,))
+            if not existing:
+                STORE.upsert_project(topic_id, title, post.get("url", ""), bucket,
+                                     int(post.get("posts_count") or 0))
+                continue
+            # Never overwrite corrections, prior failures or confirmations.
+            if STORE.query("SELECT 1 FROM sync_jobs WHERE topic_id=? AND workflow=? LIMIT 1",
+                           (topic_id, bucket)):
+                continue
+            key = STORE.queue_job(topic_id, bucket)
+            try:
+                topic = fetch_topic(topic_id)
+                base = _base_payload(topic_id)
+                payload = _cached_sync_extraction("notion_completion", topic_id, topic, (base, target_status), extract_completion)
+                missing = [name for name in REQUIRED_COMPLETION if not payload.get(name)]
+                if missing:
+                    try:
+                        extra = _cached_sync_extraction("notion_completion_supplement", topic_id, topic, (missing,), _extract_from_posts)
+                        for name, value in extra.items():
+                            if not payload.get(name) and value not in (None, "", []):
+                                payload[name] = value
+                    except Exception as exc:
+                        result["errors"].append(f"{bucket} {topic_id} 补充提取失败: {exc}")
+                STORE.set_job_payload(key, payload)
+                STORE.set_job_status(key, "ready", "已提取结项数据，请核对后手动确认")
+                result["transitions"].append(topic_id)
+            except Exception as exc:
+                STORE.set_job_status(key, "needs_input", str(exc))
+                result["errors"].append(f"{bucket} {topic_id}: {exc}")
+    _sync_scanned_agenda(board, agenda_topics, result)
+
+
+def _disabled_integration(path):
+    return not NOTION_ENABLED and (
+        path.startswith(("/api/notion/", "/api/chain/", "/notion-view", *NOTION_PROXY_PREFIXES))
+        or path in {"/api/jobs/dismiss", "/api/project-tracking/sync-funding",
+                    "/api/project-tracking/import-notion", "/api/project-tracking/import-zip"}
+        or (not path.startswith("/api/") and is_notion_page_path(path)))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2369,6 +2401,11 @@ class Handler(BaseHTTPRequestHandler):
         self.json(200, data)
 
     def do_GET(self) -> None:
+        if _RECOVERY_REQUIRED:
+            path = urllib.parse.urlparse(self.path).path
+            if path not in ("/", "/api/health", "/api/ready") and not path.startswith("/static/"):
+                self.json(503, {"error": legacy._RECOVERY_HINT, "recovery_required": True})
+                return
         try:
             self._get()
         except legacy.DataFileError as exc:
@@ -2377,9 +2414,19 @@ class Handler(BaseHTTPRequestHandler):
     def _get(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if _disabled_integration(path):
+            self.json(409, {"error": "Notion 已停用，历史资金记录尚未迁入，请勿按零值或未入账处理",
+                            "integration_disabled": True})
+            return
+        if path == "/api/ready":
+            self.json(503 if _RECOVERY_REQUIRED else 200,
+                      {"ok": not _RECOVERY_REQUIRED, "recovery_required": _RECOVERY_REQUIRED,
+                       "launch_nonce": LAUNCH_NONCE})
+            return
         if path == "/api/health":
-            self.json(200, {"ok": True, "version": BUILD_VERSION, "launch_nonce": LAUNCH_NONCE,
-                            "team_mode": TEAM_MODE, "notion_configured": bool(NOTION_TOKEN),
+            self.json(200, {"ok": not _RECOVERY_REQUIRED, "recovery_required": _RECOVERY_REQUIRED,
+                            "version": BUILD_VERSION, "launch_nonce": LAUNCH_NONCE,
+                            "team_mode": TEAM_MODE, "notion_configured": bool(NOTION_TOKEN), "notion_enabled": NOTION_ENABLED,
                             "auto_notion": False})
             return
         if path in {"/api/talk-follow.zip", "/api/review-panel.zip"}:
@@ -2403,7 +2450,7 @@ class Handler(BaseHTTPRequestHandler):
             state = enrich_jobs_state(STORE.list_state())
             state["session"] = {"username": session["username"], "role": session["role"],
                                 "csrf_token": session["csrf_token"]}
-            state["config"] = {"version": BUILD_VERSION, "team_mode": TEAM_MODE, "notion_configured": bool(NOTION_TOKEN),
+            state["config"] = {"version": BUILD_VERSION, "team_mode": TEAM_MODE, "notion_configured": bool(NOTION_TOKEN), "notion_enabled": NOTION_ENABLED,
                                "auto_notion": False}
             self.json(200, state)
             return
@@ -2457,6 +2504,28 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.json(200, _tracking_view(project_tracking.load(), session))
             return
+        if path == "/api/funds/ledger":
+            session = self._session()
+            if not session or self._guest_session():
+                self.json(401, {"error": "请先登录工作台"})
+                return
+            if not _committee_access(session):
+                self.json(403, {"error": "仅限委员会成员查阅"})
+                return
+            from . import fund_ledger
+            try:
+                args = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                topics = args.get("topic_id", [])
+                if set(args) != {"topic_id"} or len(topics) != 1 or not re.fullmatch("[1-9][0-9]{0,17}", topics[0]):
+                    self.json(400, {"error": "请指定一个有效的主题编号"})
+                    return
+                with STORE.read_snapshot() as conn:
+                    value = fund_ledger.snapshot(conn, topics[0])
+            except (ValueError, TypeError, KeyError, sqlite3.DatabaseError):
+                self.json(503, {"error": "资金台账校验失败，请核对备份", "recovery_required": True})
+                return
+            self.json(200, value)
+            return
         if path == "/api/workbench":
             guest = self._guest_session()
             if guest:
@@ -2478,12 +2547,11 @@ class Handler(BaseHTTPRequestHandler):
             value["timeline"] = legacy.timeline(value.get("board") or {})
             value["refresh_status"] = refresh_status(value.get("board") or {})
             value["project_tracking"] = project_tracking.load()
-            value.update(minutes_edit.revisions(value.setdefault("meetings", [])))
-            value["records"] = business_records.project(STORE, value["meetings"],
-                                                       _pre_review_decisions(), value["project_tracking"],
-                                                       board=value.get("board"), current_week=_meeting_week(None))
-            value["project_tracking"] = _tracking_view(value["project_tracking"], session, value.get("board"))
-            _include_weeks(value, session)
+            with STORE.read_snapshot() as conn:
+                value.update(_records(connection=conn, tracking=value["project_tracking"], board=value.get("board")))
+                value["project_tracking"] = _tracking_view(value["project_tracking"], session, value.get("board"),
+                                                          connection=conn)
+                _include_weeks(value, session, connection=conn)
             value["draft_situation_options"] = {
                 "matters": {key: label for key, label in draft_situations.MATTERS.items()
                             if key not in {"unknown", "pre_review"}},
@@ -2512,7 +2580,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "forum_username": session.get("forum_username"),
                                 "committee_member": _committee_talk_name(session.get("forum_username")) in legacy.COMMITTEE_MEMBERS,
                                 "draft_identity": drafting_characters.identity(session.get("forum_username"))}
-            value["config"] = {"version": BUILD_VERSION, "team_mode": TEAM_MODE, "notion_configured": bool(NOTION_TOKEN),
+            value["config"] = {"version": BUILD_VERSION, "team_mode": TEAM_MODE, "notion_configured": bool(NOTION_TOKEN), "notion_enabled": NOTION_ENABLED,
                                "auto_notion": False}
             self.json(200, value)
             return
@@ -2568,7 +2636,7 @@ class Handler(BaseHTTPRequestHandler):
             # 同样不走会话校验：iframe 页面是公开内容，本服务只起中继作用。
             self._proxy_notion_prefix(parsed)
             return
-        if is_notion_page_path(path):
+        if NOTION_ENABLED and is_notion_page_path(path):
             # Notion 前端地址栏规范化后的整页跳转（见 _NOTION_PAGE_PATH 说明），
             # 按同路径代理 SPA HTML 壳，浏览器地址栏与 Notion 路由完全一致。
             self._proxy_notion(parsed, target=path.lstrip("/"))
@@ -2834,7 +2902,9 @@ class Handler(BaseHTTPRequestHandler):
             if not session:
                 self.json(401, {"error": "请先登录"})
                 return
-            self.json(200, _include_weeks(_records(), session))
+            with STORE.read_snapshot() as conn:
+                result = _include_weeks(_records(connection=conn), session, connection=conn)
+            self.json(200, result)
             return
         if path == "/api/meeting-items":
             if not self._session():
@@ -2901,8 +2971,15 @@ class Handler(BaseHTTPRequestHandler):
         self.json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
+        if _RECOVERY_REQUIRED:
+            self.json(503, {"error": legacy._RECOVERY_HINT, "recovery_required": True})
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if _disabled_integration(path):
+            self.json(409, {"error": "Notion 已停用，历史资金记录尚未迁入，请勿按零值或未入账处理",
+                            "integration_disabled": True})
+            return
         if any(path.startswith(prefix) for prefix in NOTION_PROXY_PREFIXES):
             # loadCachedPageChunkV2 等 Notion 前端 XHR：请求体原样转发，不做会话校验
             self._proxy_notion_prefix(parsed)
@@ -3102,7 +3179,6 @@ class Handler(BaseHTTPRequestHandler):
                 if session["role"] not in ("operator","administrator","approver") or week!=_meeting_week(None):
                     raise PermissionError("仅可对本周项目开启新一轮评审")
                 STORE.restart_agenda(topic_id,week,data.get("token"),session["username"])
-                STORE.audit(session["username"],"agenda_round_started",topic_id,{"week":week})
                 self.json(200,_meeting_opinion_payload(topic_id,week,session))
                 return
             if path == "/api/meeting-items/opinions":
@@ -3133,15 +3209,11 @@ class Handler(BaseHTTPRequestHandler):
                             for v in agenda_rounds.effective(conn, topic_id, week)):
                         raise ValueError("该旧表态仅供历史记录使用，请刷新后重新选择")
                 # An omitted choice edits only the note. An explicit empty choice withdraws the vote.
-                saved_choice = STORE.save_meeting_opinion(
+                STORE.save_meeting_opinion(
                     topic_id, week, username, decision if "decision" in data else None, note,
                     agenda_title=_agenda_title(topic_id, week), round_number=data.get("number"),
                     guard=guard_opinion, review_scene=data.get("review_scene", ""),
-                    budget=data.get("budget", ""), budget_basis=data.get("budget_basis", ""))
-                STORE.audit(username, "meeting_opinion_saved", topic_id, {
-                    "week": week, "number": data.get("number"), "decision": saved_choice,
-                    "counted_as": meeting_agenda.OPINION_GROUP.get(saved_choice, ""),
-                    "note_only": "decision" not in data})
+                    budget=data.get("budget", ""), budget_basis=data.get("budget_basis", ""), audit_vote=True)
                 self.json(200, _meeting_opinion_payload(topic_id, week, session))
                 return
             if path == "/api/refresh":
@@ -4058,6 +4130,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.body_json()
                 task_id = int(data.get("id"))
                 rows = STORE.query("SELECT * FROM active_tasks WHERE id=?", (task_id,))
+                if not NOTION_ENABLED and rows and rows[0].get("automation_step") == "contacts":
+                    raise PermissionError("旧联系人外链已停用")
                 if not rows:
                     self.json(404, {"error": "task not found"})
                     return
@@ -4094,7 +4168,12 @@ class Handler(BaseHTTPRequestHandler):
                     for topic_id in ids:
                         post = all_posts.get(topic_id)
                         if post:
-                            STORE.create_workflow_tasks(topic_id, post.get("title", ""), quick_links())
+                            if NOTION_ENABLED:
+                                STORE.create_workflow_tasks(topic_id, post.get("title", ""), quick_links())
+                            else:
+                                from .independent_scan import contact
+                                with STORE.transaction() as conn:
+                                    contact(conn, topic_id, post.get("title", ""), utcnow())
                 STORE.audit(session["username"], "board_whitelist_updated", target, {"ids": ids})
                 self.json(200, value)
                 return
@@ -4210,6 +4289,9 @@ class Handler(BaseHTTPRequestHandler):
             request_context.close()
 
     def do_DELETE(self) -> None:
+        if _RECOVERY_REQUIRED:
+            self.json(503, {"error": legacy._RECOVERY_HINT, "recovery_required": True})
+            return
         path = urllib.parse.urlparse(self.path).path
         try:
             session = self.require_auth()
@@ -4259,6 +4341,15 @@ def main() -> None:
     parser.add_argument("--runtime-file", type=Path)
     parser.add_argument("--auto-shutdown", action="store_true")
     args = parser.parse_args()
+    from . import decision_store, fund_ledger
+    global _RECOVERY_REQUIRED
+    try:
+        with STORE.read_snapshot() as conn:
+            fund_ledger.validate(conn)
+        decision_store.initialize(STORE)
+    except (legacy.DataFileError, OSError, ValueError, KeyError, TypeError, sqlite3.DatabaseError) as exc:
+        _RECOVERY_REQUIRED = True
+        print("决议或台账校验失败，已停用业务接口和定时任务。", type(exc).__name__, flush=True)
     try:
         server = ThreadingHTTPServer((args.host, args.port), Handler)
     except OSError as exc:
@@ -4282,9 +4373,10 @@ def main() -> None:
     print(f"Spark Program Workbench: {url}")
     if args.auto_shutdown:
         threading.Thread(target=auto_shutdown_monitor, args=(server,), daemon=True).start()
-    threading.Thread(target=backups.run_schedule, args=(STORE, DATA_DIR, legacy.knowledge_root), daemon=True).start()
-    threading.Thread(target=scheduled_refresh_loop, daemon=True).start()
-    threading.Thread(target=publication_scan_loop, daemon=True).start()
+    if not _RECOVERY_REQUIRED:
+        threading.Thread(target=backups.run_schedule, args=(STORE, DATA_DIR, legacy.knowledge_root), daemon=True).start()
+        threading.Thread(target=scheduled_refresh_loop, daemon=True).start()
+        threading.Thread(target=publication_scan_loop, daemon=True).start()
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     try:

@@ -22,7 +22,7 @@ _BUDGET = re.compile(
 
 def _brief(value, size=190):
     text = " ".join(public_text(value).split()) if isinstance(value, str) else ""
-    return request_language.amount_excerpt(text, size + 1)
+    return request_language.amount_excerpt(request_language.display_excerpt(text), size + 1)
 
 
 def _floor(value):

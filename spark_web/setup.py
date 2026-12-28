@@ -8,7 +8,7 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .config import ENV_PATH, load_env, load_workspace_config
+from .config import NOTION_ENABLED, ENV_PATH, load_env, load_workspace_config
 from .notion import NotionClient, NotionError
 
 
@@ -51,6 +51,8 @@ def write_env(values: dict[str, str], path: Path = ENV_PATH) -> None:
 
 
 def main(token: str | None = None) -> None:
+    if not NOTION_ENABLED:
+        raise SystemExit("已停用 Notion 集成")
     print("Spark Program Workbench · Notion 设置")
     print("请粘贴启用了 Notion API 权限的 Personal Access Token；输入内容不会显示。")
     print("不要填写工作区连接 token、OAuth Client Secret 或页面链接中的参数。")

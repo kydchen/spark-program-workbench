@@ -95,6 +95,9 @@ def _check_access(method, path):
 
 class NotionClient:
     def __init__(self, token: str, version: str = "2026-03-11", timeout: int = 30):
+        from .config import NOTION_ENABLED
+        if not NOTION_ENABLED:
+            raise NotionError("已停用 Notion 集成")
         if not token:
             raise NotionError("NOTION_TOKEN 未配置")
         self.token = token

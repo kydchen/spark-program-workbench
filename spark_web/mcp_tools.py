@@ -252,7 +252,7 @@ DRAFT_FIELDS = ("id topic_id title template reply_week reply_number viewer_statu
 
 
 def progress(conn):
-    records = business_records.project(None, legacy.load_data().get("meetings") or [], connection=conn)
+    records = business_records.project(None, legacy.decision_meetings(conn), connection=conn)
     return {d["id"]: pick(d, "reasons notices count modified unresolved") for row in records for d in row["drafts"]}
 
 
@@ -603,8 +603,10 @@ def register_tools(register):
     @register
     def list_tasks(conn, grant, topic_id: str = "", offset: int = 0):
         """未完成任务的摘要，不含私人备注和链接。"""
+        from .config import NOTION_ENABLED
         rows = conn.execute("""SELECT id,topic_id,title,deadline FROM active_tasks WHERE done=0
-            AND (?='' OR topic_id=?) ORDER BY id DESC""", (topic_id, topic_id))
+            AND (? OR COALESCE(automation_step,'') NOT IN ('dashboard','fund_pool','project_list'))
+            AND (?='' OR topic_id=?) ORDER BY id DESC""", (int(NOTION_ENABLED), topic_id, topic_id))
         result = page([dict(r) for r in rows], offset)
         if not topic_id:
             ids = [r[0] for r in conn.execute(

@@ -74,7 +74,10 @@
       timeline?'时间线已更新，共 '+(v.timeline||[]).length+' 条。':'论坛扫描完成，共 '+(v.scanned??'—')+' 条。';
     const lines=[headline];
     if(v.status==='busy')return headline;
-    if(changed&&!timeline){
+    if(changed&&!timeline&&Array.isArray(v.intake)){
+      lines.push('采集主题 '+v.intake.length+' · 上会材料更新 '+(v.agenda_updates||[]).length+
+        ' · 新项目 '+(v.new_projects||[]).length+' · 状态迁移 '+(v.transitions||[]).length);
+    }else if(changed&&!timeline){
       lines.push('新项目 '+(v.new_projects||[]).length+' · 周更 '+(v.weekly_updates||[]).length+
         ' · 状态迁移 '+(v.transitions||[]).length+' · 新任务 '+(v.auto_tasks||[]).length);
       lines.push('未写入 Notion。同步作业需在同步页逐项核对并确认。');

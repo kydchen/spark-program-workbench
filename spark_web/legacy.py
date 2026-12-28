@@ -79,7 +79,7 @@ def read_task_data(path: Path, *, recovering=False) -> dict:
     return data
 
 
-# The file remains the source of manual minutes in this release. Do not expose
+# The JSON compatibility copy and SQLite decision ledger share a journal. Do not expose
 # tentative edits to readers. The journal contains only the prior meetings,
 # never the other fields of the task file (which can include credentials).
 _MEETING_PENDING = ContextVar("meeting_pending", default=None)
@@ -134,6 +134,7 @@ def meeting_transaction(store):
         pending = []
         try:
             with store.transaction() as conn:
+                start_audit = conn.execute("SELECT COALESCE(MAX(id),0) FROM audit_events").fetchone()[0]
                 token = _MEETING_PENDING.set(pending)
                 try:
                     yield conn
@@ -144,7 +145,9 @@ def meeting_transaction(store):
                     original, proposed = pending[0]
                     previous = original.get("meetings", [])
                     updated = proposed["meetings"]
-                    if previous != updated:
+                    if checksum(previous) != checksum(updated):
+                        from . import decision_store
+                        decision_store.record(conn, previous, updated, start_audit)
                         marker = os.urandom(16).hex()
                         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (_COMMIT_KEY, marker))
                         _atomic_json(meeting_journal_path(DATA_PATH), dict(
@@ -159,13 +162,27 @@ def meeting_transaction(store):
             recover_meeting_journal(store)
 
 
+def decision_meetings(conn):
+    """Read decisions at the same SQLite snapshot as votes, payments and receipts."""
+    from . import decision_store
+    current = decision_store.read(conn) if conn is not None else None
+    if current is not None:
+        return current
+    return load_data().get("meetings", [])
+
+
+def _mirror(meetings):
+    from . import decision_store
+    return decision_store.validate_file(DATA_PATH.with_name("spark_workbench.db"), meetings)
+
+
 def load_data() -> dict:
     with _LOCK:
         data = read_task_data(DATA_PATH)
         for field in _SECRET_FIELDS:
             data.pop(field, None)
         data.setdefault("templates", {})
-        data.setdefault("meetings", [])
+        data["meetings"] = _mirror(data.get("meetings", []))
         data["characters"] = drafting_characters.reconcile_profiles(data.get("characters"))
         data.setdefault("board_whitelist", {})
         data.setdefault("reply_tone_knowledge", "")
@@ -184,6 +201,12 @@ def save_data(data: dict) -> None:
                 raise RuntimeError("每次会议操作只允许一次纪要写入")
             pending.append((raw, clean))
             return
+        from .storage import checksum
+        _mirror(raw.get("meetings", []))
+        if checksum(raw.get("meetings", [])) != checksum(clean.get("meetings", [])):
+            # Legacy helpers can still prepare a new installation before the
+            # baseline exists. Once activated, edits require the recorder.
+            _mirror(clean.get("meetings", []))
         # 密文字段不回填进对外数据，但必须从磁盘原样保留，
         # 否则任何一次 load→save 往返都会把 Talk 绑定 / AI Key 永久抹掉
         for field in _SECRET_FIELDS:
