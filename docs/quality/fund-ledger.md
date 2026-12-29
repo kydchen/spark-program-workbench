@@ -86,3 +86,45 @@ GET /api/funds/ledger?topic_id=900，单个正整数。团队沿用现有四名�
 - issues 按 issue_id 识别，保留原始 detail 和追加的 history。全局项 topic_id 可为空。缺历史索引、同周同轮重复决议、同一交易被多次引用、同区块相同收款与金额、超过总额、结项仍有余额和高额手续费等只提示核查。手续费预警默认单笔达到 1 CKB，可在输入指定正整数 fee_warning_shannons。未命中不保证没有重复或缺失。
 - POST /api/funds/reviews 不带查询参数，使用现有会话、X-CSRF-Token 和 application/json。仅提交 revision、issue_id、action、reason 及可选 evidence。版本与编号取自 GET。理由必填，confirm 和 supplement 还要求依据，每栏最多 500 字符。身份由服务端决定。open 可 confirm 或 dispute，confirmed、disputed 须先 reopen 才能改判，supplement 不改状态。响应为 revision、issue_id、status、posting_allowed。
 - 409 表示版本或状态冲突。保留输入，重读并请人确认，不自动重试。400 / 415 检查格式，401 / 403 检查会话、身份与 CSRF，503 暂停复核并核查备份。旧版本缺少路由时隐藏增强功能。原因、依据和外部引用按纯文本展示，勿放入公共视图。
+
+## 追加历史依据和增量核对
+
+在本地分别准备前后两个完整目录。每个目录都需要 capture.json 和 registry.json。dispositions.json 与 receipts.json 可选，不能把上一批已经核过的记录从下一批抽走。核对使用本地文件，不访问区块浏览器、钱包、Notion 或运行中数据库。输出包含地址和内部复核编号，不应公开。
+
+    python -IB tools/check_fund_increment.py /private/before /private/after
+    python -IB tools/rehearse_funds.py /private/frozen/state /private/after --review-copy /private/review-next
+
+两条命令分工不同。第一条比较完整快照、登记、处置依据和外部执行凭证。第二条使用冻结的业务数据，补充项目状态和决议检查，验证隔离导入、重启、回滚和恢复。只用旧版 reconcile_history.py 检查链上原始资料时，不会读取新增的两个可选文件。现有业务库不做原地追加或覆盖。
+
+| 增量结果 | 判断和后续处理 |
+|---|---|
+| unchanged | 未找到实质增量。原始列表重排可使文件内容摘要变化。 |
+| advanced | 增加的交易均高于旧样本最大区块。不能据此证明当前链高或中间区块已全部覆盖。 |
+| backfill / mixed | 有旧区间补录。mixed 还包含更高区块的交易。不能把补录算作本期支出。 |
+| evidence_only | 只增补身份、说明、引用或回执。没有新增链上交易。 |
+
+- 第一条命令退出 0 表示未变且无提示。1 表示有变化或仍有待核事项，应读报告。2 表示证据不兼容或输入无效，不输出部分结论。删除旧交易、篡改旧输入输出或凭证、缺少前序输出、重复认领和钱包快照不一致都会阻断核对。
+- chain.wallet_changes 给出交易记录有变化的钱包。capacity_delta_ckb 包括代币占用容量，新增钱包原值未知时差额为 null。changed_projects 列出项目变动字段。alerts 分开给出 remaining、appeared、no_longer_flagged。某提示消失仅说明检测结果变了，不能据此认定委员已确认。
+- 保留旧副本、来源和审计。新批次有自己的 revision 和 issue_id，确认记录不跨批自动迁移。历史更正若需要删除或替换旧证据，应另建独立基线再人工核对。不能用新批次替换运行中的数据卷。
+
+### 历史依据
+
+dispositions.json 为对象，schema 固定为 spark.fund-dispositions.v1，items 为数组。每条必须有 kind、topic_id、tx_hash、index、block、asset、amount、source、source_digest、reviewer。区块和输出序号使用整数，amount 使用与该输出一致的规范十进制文本。来源由操作者独立核实。全批不允许同一输出被重复处置。没有全局豁免。
+
+| kind | 额外字段 | 对复核的影响 |
+|---|---|---|
+| chain_payout | recipient | 需匹配本轮多签、区块有效期内的收款地址和同位置、同金额的历史凭证。实收已在 paid 中，仅追加事实说明，不重复计入。不回写公示。 |
+| committee_handled | recipient、handler | 仅限有明确转出记录、未被收款凭证或申请人地址认领的历史 USDI。原始转出仍保留。经办人归属来自委员会说明，不能由此推断损耗、退款或兑换。 |
+| recorded_excess | grant_ckb、basis | basis 是当时所有适用 CKB 输出组成的数组，每项仅有 tx_hash、index。按区块、交易号和输出序号重算多签直付和垫付，入口绑定首次超额输出。集合不同则 current 为 false，当前告警仍保留。历史差额不生成应收或追加授权。 |
+
+导入后，委员可在 GET /api/funds/reviews 的 projects[主题编号].historical_facts 查看事实，缺少该字段按空数组处理。batch.historical_facts 为说明条数，batch.archived_alerts 为由说明直接归档的提示数，两者不可相加。不要把说明中的金额再加进 paid。前一批资料没有这些字段仍能读取。
+
+### 外部执行回执
+
+付款由外部执行，工作台只校验回传的证据。policy.payment_execution 为 external，payment_authorized 与 posting_allowed 均为 false。未开通付款、签名、转账、外部账号或代付写接口。
+
+- receipts.json 为对象，schema 固定为 spark.execution-receipts.v1，items 为累计的完整回执数组。每条包含 receipt_id、topic_id、tx_hash、index、recipient、amount_ckb、source、source_digest、reviewer。receipt_id 为 1 至 64 个英数字、点、下划线或连字符，首位为英数字，忽略大小写去重。amount_ckb 是精确实收，最多 8 位小数，不能用公示金额替代。
+- 本项目多签出款无需额外字段。实际出款方是独立地址时，另需 payer、payer_source、payer_source_digest，须有独立于回执的出款人证明。个人垫付、找零、其他项目多签、主钱包、跨项目地址归属不明确、输出重复、金额不符或收款地址失效均拒绝。地址所属人和执行授权需在工作台外核实。
+- execution_outputs[].state 为 output_verified 仅表明该笔输出吻合。批次只固定回执的数量和摘要，不计入申请人实付，不新增付款状态，也不抵消其他警告。原始完整回执需在私有目录留存。
+
+可运行 tests/test_fund_dispositions.py、test_fund_delta.py、test_fund_increment.py、test_execution_receipts.py 中的合成样例。这四个模块也加入了关闭 Notion 后的回归测试。

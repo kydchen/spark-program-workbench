@@ -28,13 +28,13 @@ def migrate(store, state, inputs, *, interrupt=False):
     wallets = read("local-wallets.json") if (inputs / "local-wallets.json").exists() else []
     capture_path, registry_path = inputs/"capture.json", inputs/"registry.json"
     tracking = json.loads((state / "project_tracking.json").read_text(encoding="utf-8-sig"))
-    preview = None
-    if any(p.exists() or p.is_symlink() for p in (capture_path, registry_path)):
-        from tools.reconcile_history import load_object
+    preview = dispositions = None
+    if any(p.exists() or p.is_symlink() for p in (capture_path, registry_path, inputs/"dispositions.json",
+                                                   inputs/"receipts.json")):
+        from tools.check_fund_increment import read_batch
         from spark_web import fund_review
-        registry = load_object(registry_path)
-        preview = fund_review.prepare(load_object(capture_path), registry,
-                                      {str(t["topic_id"]): t for t in tracking["projects"]})
+        current = read_batch(inputs, {str(t["topic_id"]): t for t in tracking["projects"]})
+        registry, dispositions, preview = current["registry"], current["dispositions"], current["preview"]
         # Review-only mappings never become authority for formal postings.
         # Any independently approved local wallet must agree with this evidence.
         from spark_web import ledger_proof, payment_guard
@@ -56,7 +56,7 @@ def migrate(store, state, inputs, *, interrupt=False):
         records = ledger_import.build(db, tracking, rows, tables, links, wallets)
         if preview is not None:
             fund_review.add_decision_checks(preview, records)
-            records.extend(fund_review.sources(preview, registry))
+            records.extend(fund_review.sources(preview, registry, dispositions=dispositions))
             records.sort(key=lambda row: row["ref"])
         if interrupt:
             db.execute("""CREATE TEMP TRIGGER simulate_ledger_failure BEFORE INSERT ON audit_events
@@ -71,6 +71,8 @@ def migrate(store, state, inputs, *, interrupt=False):
         from collections import Counter
         report["reviews"] = dict(projects=len(preview["projects"]), batch=preview["batch"],
                                  alerts=dict(Counter(i["code"] for i in preview["issues"])))
+        if current["verified"]:
+            report["reviews"]["verified_outputs_only"] = len(current["verified"])
     return report
 
 

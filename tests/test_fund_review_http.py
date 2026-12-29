@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from spark_web import fund_ledger, fund_review, server
-from spark_web.storage import Store
+from spark_web.storage import Store, checksum
 
 
 PATH = "/api/funds/reviews"
@@ -175,7 +175,7 @@ class ReviewHTTP(unittest.TestCase):
         self.assertEqual(self.call()[1]["state"], "not_imported")
         item = dict(issue_id=PAYLOAD["issue_id"], topic_id="123", code="amount_difference",
                     detail=dict(original_amount="200", observed_amount="210"))
-        preview = dict(batch=dict(digest="d"*64), projects={}, issues=[item])
+        preview = dict(batch=dict(digest="d"*64, registry_digest=checksum({})), projects={}, issues=[item])
         with self.store.transaction() as conn:
             first = fund_ledger.stage(conn, list(fund_review.sources(preview, {})), "fixture")
             original = fund_ledger.facts(conn)
