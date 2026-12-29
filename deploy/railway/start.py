@@ -205,7 +205,8 @@ def main() -> int:
     environment = {**os.environ, "SPARK_DATA_DIR": str(state),
                    "SPARK_TEAM_MODE": "1", "SPARK_TEAM_HTTPS_ORIGIN": f"https://{domain}",
                    "SPARK_WALLET_ONLY_LOGIN": "1", "SPARK_MCP_ENABLED": os.getenv("SPARK_MCP_ENABLED", "1"),
-                   "SPARK_NOTION_AUTO_EXECUTE": "0", "RAILWAY_PUBLIC_DOMAIN": domain}
+                   "SPARK_NOTION_MODE": "off", "SPARK_NOTION_AUTO_EXECUTE": "0",
+                   "NOTION_TOKEN": "", "RAILWAY_PUBLIC_DOMAIN": domain}
     permissions = {"user": user.pw_uid, "group": user.pw_gid, "extra_groups": []} if user else {}
     run_timeline_job(state, environment, permissions)
     stopped = Event()

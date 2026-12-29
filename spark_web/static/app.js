@@ -354,9 +354,7 @@ function render(){
   const detached=state.config.notion_enabled===false;
   $('#mVerified').closest('article').hidden=guest||detached;
   $('#recentJobs').closest('section').hidden=guest||detached;
-  if(detached){
-    for(const element of $$('#syncTrackingFunding,#importTrackingZip'))element.hidden=true;
-  }
+  for(const element of $$('[data-notion-only],#syncTrackingFunding,#importTrackingZip'))element.hidden=guest||detached;
   $('#connection').textContent=guest?'只读访问':detached?'独立运行':state.config.notion_configured?'Notion 手动确认':'Notion 待配置';
   globalThis.WritingReview?.bindSession();
   globalThis.CommitteeTasks?.refresh({records:state.records});
@@ -828,6 +826,7 @@ function openFunding(row){
   const dialog=$('#trackingFunding'),form=$('#fundingForm'),error=$('#fundingError');
   const editable=canEditFunding(row), view=fundingDisplay(row), {version,notes=[],references=[]}=row.funding;
   const closed=paidOnly(trackingCategory(row)), resetOnly=!!row.funding.reset_only;
+  const sourceName=state.config?.notion_enabled===false?'历史 Notion':'Notion';
   const fields=Object.entries(fundingFields).filter(([key])=>view[key]);
   const editor=fundingEditor={session:state.session,csrf,dirty:false};
   const inputs=[];
@@ -848,9 +847,9 @@ function openFunding(row){
         ${editable&&view[key].manual?`<label class="funding-reset"><input type="checkbox" name="${key}Reset">恢复自动读取「${label}」</label>`:''}
       </section>`).join('')}
     ${fundingReceipts(row)}
-    ${closed?'':'<p class="muted">Notion 金额仅供比对，不计入批准或已发放金额。</p>'}
-    ${view.proposed?`<p>Notion 拟资助 · ${esc(view.proposed)}</p>`:''}
-    ${view.settled?`<p>Notion 结项表 · ${esc(view.settled)}</p>`:''}
+    ${closed||state.config?.notion_enabled===false&&!view.proposed&&!view.settled?'':`<p class="muted">${sourceName} 金额仅供比对，不计入批准或已发放金额。</p>`}
+    ${view.proposed?`<p>${sourceName} 拟资助 · ${esc(view.proposed)}</p>`:''}
+    ${view.settled?`<p>${sourceName} 结项表 · ${esc(view.settled)}</p>`:''}
     ${notes.map(note=>`<p class="muted">${esc(note)}</p>`).join('')}
     ${links.length?`<p>${links.join(' · ')}</p>`:''}`;
   $('#fundingSave').hidden=!editable;
@@ -1233,7 +1232,7 @@ function renderProjectTracking(){
   moneyHeader.textContent=paidOnly(status)?'已发放':status==='In-Progress'?'已批准 / 已发放':
     ['Submitted','Pre-review','Pending'].includes(status)?'申请金额':'资金';
   moneyHeader.title=paidOnly(status)?'同一轮申请共享发放记录。点击查看付款来源。待核不等于零。':
-    '点击金额查看公告和链上核验结果，或手动核对。Notion 金额仅供比对。待核不等于零。';
+    '点击金额查看公告和链上核验结果，或手动核对。待核不等于零。';
   table.classList.toggle('hide-schedule',!!status&&status!=='In-Progress');
   table.classList.toggle('hide-money',['申请人有话说','Rejection'].includes(status));
   const errors=data.refresh_errors?.length||0;
@@ -1241,7 +1240,9 @@ function renderProjectTracking(){
   $('#trackingMode').textContent=canReviewTracking()?'预览不改数据，复核需逐项确认':'日期只读 · 可查看来源和差异';
   const scope={all:'全部项目',active:'在跑项目',one:'单帖'}[data.forum_refresh_scope];
   $('#trackingSync').innerHTML=`<span>论坛最近成功更新${scope?'（'+esc(scope)+'）':''} ${trackingWhen(data.forum_refreshed_at)}</span>
-    <span>Notion 对照更新 ${trackingWhen(data.funding_synced_at)}</span>
+    ${state.config?.notion_enabled===false?
+      (data.funding_synced_at?`<span>历史 Notion 快照 ${trackingWhen(data.funding_synced_at)}</span>`:''):
+      `<span>Notion 对照更新 ${trackingWhen(data.funding_synced_at)}</span>`}
     <span>人工复核 ${trackingWhen(data.last_reviewed_at)}</span><span>北京时间</span>
     ${errors?`<span class="tracking-alert">上次刷新有 ${errors} 个帖子读取失败</span>`:''}`;
   const exact=/^#(\d+)$/.exec($('#trackingSearch').value.trim())?.[1];
@@ -1365,12 +1366,13 @@ function trackingReviewHistory(review){
 function trackingFundingDetail(row){
   const status=trackingCategory(row);
   if(paidOnly(status))return `<h3>发放记录</h3>${trackingAmounts(row,status)}`;
+  const sourceName=state.config?.notion_enabled===false?'历史 Notion':'Notion';
   return `<h3>资金来源对照</h3>
     ${hasTrackingFunding(row)?fundingButton(row):''}
     <p>主帖申请 ${esc(row.proposal_budget||"—")} · 立项决议 ${esc(trackingApproved(row)||"—")}
       · 拟资助 ${esc(row.proposed_amount??"—")} ${esc(row.proposed_amount_source||"")}
-      · Notion 对照 ${esc(row.actual_amount??"—")} ${esc(row.actual_amount_source||"")}</p>
-    <p class="muted">Notion 金额仅供核对。${hasTrackingFunding(row)?'点击资金栏可查看公告及逐笔核验结果。':''}百分比按来源保留。</p>`;
+      · ${sourceName} 对照 ${esc(row.actual_amount??"—")} ${esc(row.actual_amount_source||"")}</p>
+    <p class="muted">${sourceName} 金额仅供核对。${hasTrackingFunding(row)?'点击资金栏可查看公告及逐笔核验结果。':''}百分比按来源保留。</p>`;
 }
 function openTrackingDetail(row,notice='',focusAgreement=false){
   const signals=visibleTrackingSignals(row);
@@ -1499,7 +1501,7 @@ function refreshTrackingTopic(topic_id){
     toast(data.refresh_errors?.length?'帖子读取失败，请检查论坛连接':'单帖更新完成',!!data.refresh_errors?.length));
 }
 function syncTrackingFunding(){
-  if(!canEditTracking())return;
+  if(!canEditTracking()||state.config?.notion_enabled===false)return;
   if(!state.config?.notion_configured)return toast('请先配置 Notion Token',true);
   if(!state.project_tracking?.projects?.length)return toast('请先刷新在跑项目',true);
   if(!confirm('更新工作台中的 Notion 对照记录？读入的金额仅供核对，不会覆盖手填金额。'))return;
@@ -1532,7 +1534,7 @@ function confirmImportTracking(){
   });
 }
 function importTrackingZip(file){
-  if(!file||!canEditTracking())return;
+  if(!file||!canEditTracking()||state.config?.notion_enabled===false)return;
   $('#trackingZipFile').value='';
   $('#trackingTools').close();
   if(!/\.zip$/i.test(file.name)||file.size>50_000_000)return toast('请选择不超过 50 MB 的 Notion ZIP 导出文件',true);
@@ -4371,7 +4373,7 @@ function projectJobCard(topicId,jobs){
   return `<article class="card"><h3>${esc(name)}</h3><p>${first.applicant?'申请人 '+esc(first.applicant):'&nbsp;'}</p><div class="stack">${jobs.map(j=>jobStatusRow(j,true)).join('')}</div></article>`;
 }
 const NOTION_SOURCE_NAMES={fund_allocations:'资金分配表 / Fund Allocations',transactions:'交易记录表 / Transactions',ongoing_projects:'进行中项目表 / Ongoing Projects',completed_projects:'已完成项目表 / Completed Projects'};
-async function loadNotionOverview(){if(state?.config?.notion_enabled===false)return;try{state.notion_overview=await api('/api/notion/overview');renderNotionSources()}catch(e){/* 未配置 Notion 时静默 */}}
+async function loadNotionOverview(){if(isGuest()||state?.config?.notion_enabled===false)return;try{state.notion_overview=await api('/api/notion/overview');renderNotionSources()}catch(e){/* 未配置 Notion 时静默 */}}
 function renderNotionSources(){const diff=$("#notionDifferences");if(diff&&!state.notion_overview?.inspect_only)diff.hidden=true;const el=$("#notionSources"),st=$("#notionOverviewStatus");if(!el)return;const ov=state.notion_overview;const tab=previewTabs[previewActive];if(!ov||!ov.sources||!Object.keys(ov.sources).length){el.innerHTML=empty('尚未检索 Notion 表单，点击预览面板的「只读检查」');if(st)st.textContent='';return}if(st)st.textContent=ov.updated_at?`最后检索：${fmtDate(ov.updated_at)}`:'';if(!tab){el.innerHTML=empty('');return}const k=tab.key,v=ov.sources[k];if(!v){el.innerHTML=empty('该表暂无对账数据');return}el.innerHTML=`<details open><summary>${esc(tab.label)} · ${v.count||0} 行</summary><div class="stack">${(v.rows||[]).map(r=>`<div class="compact-row" data-pid="${esc(notionPageId(r.url))}" data-title="${esc((r.title||r.id||'').trim())}"><a href="${esc(r.url)}" target="_blank" rel="noreferrer">${esc(r.title||r.id)}</a>${r.status?`<span>${esc(r.status)}</span>`:''}</div>`).join('')||empty('空表')}</div></details>`}
 function notionPageId(url){const m=String(url||'').toLowerCase().replace(/[^0-9a-f]/g,'').match(/([0-9a-f]{32})/);return m?m[1]:''}
 function clearRowHighlight(){document.querySelectorAll('.preview-table tr.row-highlight').forEach(t=>t.classList.remove('row-highlight'))}
@@ -4380,7 +4382,7 @@ function locatePreviewRow(rowEl){clearRowHighlight();const pid=rowEl.dataset.pid
 // Notion 前端在「外链域」上对公开页渲染 404（平台策略），iframe 嵌 Notion SPA 不可用；
 // 改为服务端经匿名数据接口拉 recordMap，本地渲染成表格；双击单元格可核对后手动写回 Notion。
 let previewTabs=[],previewLoaded=new Set(),previewActive=0,previewData={};
-async function loadNotionPreview(){if(state?.config?.notion_enabled===false)return;try{const v=await api('/api/notion/preview');previewTabs=(v&&v.tabs)||[]}catch(e){previewTabs=[]}renderPreviewTabs()}
+async function loadNotionPreview(){if(isGuest()||state?.config?.notion_enabled===false)return;try{const v=await api('/api/notion/preview');previewTabs=(v&&v.tabs)||[]}catch(e){previewTabs=[]}renderPreviewTabs()}
 function renderPreviewTabs(){const bar=$("#previewTabs"),box=$("#previewFrames");if(!bar||!box)return;previewLoaded=new Set();previewData={};if(!previewTabs.length){bar.replaceChildren();box.innerHTML='<p class="muted preview-empty">未配置预览页面</p>';return}bar.innerHTML=previewTabs.map((t,i)=>`<span class="preview-tab"><button data-pi="${i}" class="${i===0?'active':''}">${esc(t.label)}</button>${t.url?`<a class="preview-open-link" href="${esc(t.url)}" target="_blank" rel="noreferrer" title="在 Notion 中打开">↗</a>`:''}</span>`).join('');box.innerHTML=previewTabs.map((t,i)=>`<div class="preview-pane" data-pi="${i}" style="display:${i===0?'':'none'}"><div class="preview-loading muted">加载中…</div></div>`).join('');bar.querySelectorAll('button').forEach(b=>b.onclick=()=>activatePreview(Number(b.dataset.pi)));activatePreview(0)}
 function activatePreview(i){previewActive=i;const bar=$("#previewTabs"),box=$("#previewFrames");if(!bar||!box)return;bar.querySelectorAll('button').forEach(b=>b.classList.toggle('active',Number(b.dataset.pi)===i));box.querySelectorAll('.preview-pane').forEach(p=>{const on=Number(p.dataset.pi)===i;p.style.display=on?'':'none';if(on&&!previewLoaded.has(i)){previewLoaded.add(i);loadPreviewTable(i)}});renderNotionSources()}
 async function loadPreviewTable(i,force){const pane=$("#previewFrames")&&$("#previewFrames").querySelector(`.preview-pane[data-pi="${i}"]`);const tab=previewTabs[i];if(!pane||!tab)return;pane.innerHTML='<div class="preview-loading muted">正在从 Notion 拉取数据…</div>';try{const v=await api(`/api/notion/preview-table?key=${encodeURIComponent(tab.key)}${force?'&refresh=1':''}`);previewData[i]=v;pane.innerHTML=previewTableHtml(v,i);bindPreviewEditing(pane,i);const rb=pane.querySelector('.preview-refresh');if(rb)rb.onclick=()=>loadPreviewTable(i,true)}catch(e){pane.innerHTML=`<div class="preview-error">⚠ ${esc(e.message||'加载失败')}<br><a href="${esc(tab.url||'')}" target="_blank" rel="noreferrer">在 Notion 中打开 ↗</a></div>`}}
@@ -4465,7 +4467,7 @@ function renderBackup(){
   label.textContent=(b?.last_day?'最近备份 '+b.last_day+' · '+b.last_file:(b?.enabled?'等待首次备份，重载后可查看结果':'尚无自动备份'))+
     (b?.error?' · 最近一次失败（'+b.error+'），请检查磁盘、备份目录和文件完整性。':'');
 }
-function renderSettings(){renderBackup();$("#dataExportPanel").hidden=!["operator","approver","administrator"].includes(state.session?.role);$("#settingTeamMode").checked=!!state.config?.team_mode;$("#systemFacts").innerHTML=`<div><span>程序版本</span><strong>${esc(state.config.version||'未知')}</strong></div><div><span>服务地址</span><strong>${esc(location.host)}</strong></div><div><span>页面关闭</span><strong>自动释放端口</strong></div><div><span>团队模式</span><strong>${state.config.team_mode?'已开启':'关闭'}</strong></div><div><span>Notion Token</span><strong>${state.config.notion_configured?'已配置':'未配置'}</strong></div><div><span>Notion 写入</span><strong>逐项确认</strong></div><div><span>${state.config.team_mode?'共用 AI Key':'AI Key'}</span><strong>${state.ai?.has_key?'已配置':'未配置'}</strong></div>`}
+function renderSettings(){renderBackup();$("#dataExportPanel").hidden=!["operator","approver","administrator"].includes(state.session?.role);$("#settingTeamMode").checked=!!state.config?.team_mode;$("#systemFacts").innerHTML=`<div><span>程序版本</span><strong>${esc(state.config.version||'未知')}</strong></div><div><span>服务地址</span><strong>${esc(location.host)}</strong></div><div><span>页面关闭</span><strong>自动释放端口</strong></div><div><span>团队模式</span><strong>${state.config.team_mode?'已开启':'关闭'}</strong></div>${state.config.notion_enabled===false?'':`<div><span>Notion Token</span><strong>${state.config.notion_configured?'已配置':'未配置'}</strong></div><div><span>Notion 写入</span><strong>逐项确认</strong></div>`}<div><span>${state.config.team_mode?'共用 AI Key':'AI Key'}</span><strong>${state.ai?.has_key?'已配置':'未配置'}</strong></div>`}
 async function loadForumSettings(){try{state.forum_settings=await api('/api/settings/forum');renderForumSettings()}catch(e){/* 旧版本服务端或无权限时静默 */}}
 function renderForumSettings(){const v=state.forum_settings||{},team=state.config?.team_mode,input=$("#settingTalkUsername");if(input&&document.activeElement!==input){input.value=(team?state.session?.forum_username:v.talk_username)||'';input.disabled=!!team}const hint=$("#forumSettingsHint");if(hint)hint.textContent=(team?'团队身份由管理员配置；':'')+'草稿发布后可用回帖链接归档。'}
 async function loadAudit(){try{const v=await api('/api/audit');$("#auditRows").innerHTML=(v.events||[]).map(x=>`<tr><td>${esc(fmtDate(x.created_at))}</td><td>${esc(x.actor)}</td><td>${esc(x.action)}</td><td>${esc(x.target)}</td><td><small>${esc(x.details_json)}</small></td></tr>`).join('')||`<tr><td colspan="5">${empty('暂无审计记录')}</td></tr>`}catch(e){toast(e.message,true)}}
@@ -4533,7 +4535,7 @@ $('#confirmImportTracking').onclick=confirmImportTracking;
 $('#importTrackingText').onclick=()=>$('#trackingTools').close();
 $('#importTrackingZip').onclick=()=>$('#trackingZipFile').click();
 $('#trackingTools').ondragover=e=>{
-  if([...e.dataTransfer.items].some(item=>item.kind==='file')){e.preventDefault();e.dataTransfer.dropEffect='copy'}
+  if([...e.dataTransfer.items].some(item=>item.kind==='file')){e.preventDefault();e.dataTransfer.dropEffect=state.config?.notion_enabled===false?'none':'copy'}
 };
 $('#trackingTools').ondrop=e=>{e.preventDefault();importTrackingZip(e.dataTransfer.files[0])};
 $('#trackingZipFile').onchange=e=>importTrackingZip(e.target.files[0]);

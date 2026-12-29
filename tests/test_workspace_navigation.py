@@ -79,6 +79,46 @@ class WorkspaceNavigation(unittest.TestCase):
         p.click("#sectionNav [data-view=timeline]")
         self.location("projects", "timeline")
 
+    def test_detached_settings_tracking_and_guest_do_not_offer_retired_actions(self):
+        p = self.page
+        self.data["config"].update(notion_enabled=False, notion_configured=True)
+        p.evaluate("load()")
+        p.click("#nav [data-section=more]")
+        self.assertNotIn("Notion", p.inner_text("#view-settings"))
+        p.evaluate("""() => {
+          state.refresh_status={last_status:'partial', last_error:'部分步骤未完成，请核对任务和同步记录。'};
+          ForumScan.render();
+        }""")
+        self.assertIn("请核对待办和审计记录", p.text_content("#scanInfo"))
+        self.assertIn("同步记录", p.evaluate("state.refresh_status.last_error"))
+        self.assertNotIn("Notion", p.get_attribute("#refresh", "title") or "")
+        self.assertNotIn("Notion", p.get_attribute("#refreshTimelinePosts", "title") or "")
+        p.click("#nav [data-section=projects]")
+        p.click("[data-view=timeline]")
+        p.click("[data-timeline-tab=tracking]")
+        p.click("#openTrackingTools")
+        self.assertNotIn("ZIP", p.inner_text("#trackingTools"))
+        self.assertTrue(p.locator("#syncTrackingFunding").is_hidden())
+        self.assertTrue(p.locator("#importTrackingText").is_visible())
+        dialogs = []
+        p.on("dialog", lambda d: (dialogs.append(d.type), d.dismiss()))
+        p.evaluate("""() => {
+          const dt=new DataTransfer();
+          dt.items.add(new File([''], 'old.zip', {type:'application/zip'}));
+          document.querySelector('#trackingTools').dispatchEvent(new DragEvent('drop',{dataTransfer:dt}));
+        }""")
+        self.assertEqual(dialogs, [])
+        self.assertTrue(p.locator("#trackingTools").is_visible())
+        p.keyboard.press("Escape")
+        requests = []
+        p.on("request", lambda r: requests.append(r.url))
+        p.evaluate("""async () => {
+          state.session.role='guest';
+          delete state.config.notion_enabled;
+          await loadNotionPreview(); await loadNotionOverview();
+        }""")
+        self.assertFalse(any("/api/notion/" in url for url in requests))
+
     def test_labels_and_queue_reminders_fit_narrow_and_wide_navigation(self):
         p = self.page
         self.data.update(can_confirm_week=False, can_vote=True)

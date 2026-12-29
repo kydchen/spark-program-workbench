@@ -177,14 +177,20 @@ server.main()
                 patch.object(start, "prepare_state"), patch.object(start.os, "umask"), \
                 patch.object(start.os, "geteuid", return_value=1), patch.object(start.signal, "signal"), \
                 patch.object(start, "preserve_tracking"), patch.object(start, "preserve_tasks"), \
-                patch.object(start, "run_timeline_job"), redirect_stdout(io.StringIO()):
+                patch.object(start, "run_timeline_job") as timeline, redirect_stdout(io.StringIO()):
             for ready, mcp in ((True, "1"), (False, "1"), (True, "0")):
                 with self.subTest(ready=ready, mcp=mcp):
                     steps = []
                     nonce = None
 
+                    def check_environment(env):
+                        self.assertEqual(env["SPARK_NOTION_MODE"], "off")
+                        self.assertEqual(env["SPARK_NOTION_AUTO_EXECUTE"], "0")
+                        self.assertEqual(env["NOTION_TOKEN"], "")
+
                     def spawn(command, *, env, **permissions):
                         nonlocal nonce
+                        check_environment(env)
                         if command[0] == "caddy":
                             steps.append("caddy")
                         elif command[2] == "spark_web.server":
@@ -201,13 +207,16 @@ server.main()
                         steps.append("check")
                         return ready
 
-                    with patch.dict(start.os.environ, {"SPARK_MCP_ENABLED": mcp}), \
+                    old_env = {"SPARK_MCP_ENABLED": mcp, "SPARK_NOTION_MODE": "legacy",
+                               "SPARK_NOTION_AUTO_EXECUTE": "1", "NOTION_TOKEN": "old-token"}
+                    with patch.dict(start.os.environ, old_env), \
                             patch.object(start, "web_ready", side_effect=probe), \
                             patch.object(start.subprocess, "Popen", side_effect=spawn), \
                             patch.object(start, "Event") as event:
                         event.return_value.is_set.return_value = False
                         event.return_value.wait.return_value = True
                         self.assertEqual(start.main(), 0)
+                    check_environment(timeline.call_args.args[1])
                     expected = ["web", "check"]
                     if ready and mcp == "1":
                         expected.append("mcp")

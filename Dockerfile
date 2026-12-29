@@ -29,10 +29,10 @@ COPY --from=wallet /app/spark_web/static/wallet-auth.js ./spark_web/static/
 COPY --from=wallet /app/spark_web/wallet-auth-verify.cjs ./spark_web/
 COPY knowledge ./knowledge
 COPY spark_task_tracker.py build_knowledge_index.py committee_phrasing_skill.md ./
-# Optional during the transition. Only the two known public config files may enter the image.
-RUN --mount=type=bind,source=.,target=/src \
-    for file in notion_workspace.json notion_preview.json; do \
-      if [ -f "/src/$file" ]; then cp "/src/$file" ./ || exit 1; fi; \
+# Fail the build if a packaging change brings retired connectors back.
+RUN for file in notion_workspace.json notion_preview.json spark_web/notion.py \
+        spark_web/notion_preview.py spark_web/notion_confirmation.py spark_web/workflows.py; do \
+      test ! -e "$file" || exit 1; \
     done
 COPY deploy/railway/Caddyfile deploy/railway/start.py ./deploy/railway/
 
