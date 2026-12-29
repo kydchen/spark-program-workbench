@@ -5,7 +5,7 @@ from unittest.mock import patch
 import test_committee_payment_followup as panel
 import test_execution_funds as funds
 from test_review_requests import observe, post
-from spark_web import agenda_rounds, execution_context, mcp_tools, review_calendar, server
+from spark_web import agenda_rounds, config, execution_context, mcp_tools, review_calendar, server
 
 
 TOPIC = "11041"
@@ -83,7 +83,7 @@ class TerminalFollowup(unittest.TestCase):
             dict(id="offline", date=self.week, resolutions=[self.resolution])]
         tasks = self.record()["tasks"]
         self.assertIn("跟进付款并核对交易", tasks)
-        self.assertIn("核对结项记录及 Notion", tasks)
+        self.assertIn("核对结项记录及 Notion" if config.NOTION_ENABLED else "核对结项记录", tasks)
         draft = self.store.save_review_draft(TOPIC, "示例", "", "reply", "付款确认", reply_week=self.week,
                                              replace_untouched=False)
         reviews = self.fixture.read(panel.HOME)["tasks"]["review"]
