@@ -145,6 +145,7 @@ class SharedSettingsUI(SharedSettingsFixture):
             p.route("**/*", lambda r: r.continue_() if r.request.url.startswith(base + "/") else r.abort())
             p.route("**/api/notion/preview*", lambda r: r.fulfill(json={"tabs": []}))
             p.goto(base)
+            p.click('#nav [data-section=more]')
             p.locator('.nav-item[data-view="settings"]').click()
             p.wait_for_function('document.querySelector("#settingModel").value === "initial"')
             self.assertEqual(p.is_visible("#settingKey"), role != "viewer")

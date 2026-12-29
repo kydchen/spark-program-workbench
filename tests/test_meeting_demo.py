@@ -129,6 +129,13 @@ class MeetingRehearsal(unittest.TestCase):
         find = page.locator
         expect(find(".mi-item")).to_have_count(4)
 
+        # Demo references should be legible without linking to real forum topics.
+        find("#nav [data-section=desk]").click()
+        expect(find(".ct-line .ct-id").first).to_be_visible()
+        expect(find(".ct-line .ct-evidence").first).to_contain_text("#")
+        expect(find(".ct-line .ct-evidence").first).to_be_visible()
+        expect(find(".ct-line a[href]")).to_have_count(0)
+
         def switch(member):
             with page.expect_navigation():
                 find("#demo-role").select_option(member)

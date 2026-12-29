@@ -177,6 +177,7 @@ class PersonalAIUI(PersonalFixture):
         page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(base + "/") else r.abort())
         page.route("**/api/notion/preview*", lambda r: r.fulfill(json={"tabs": []}))
         page.goto(base)
+        page.click('#nav [data-section=more]')
         page.locator('.nav-item[data-view="settings"]').click()
         expect(page.locator("#settingModel")).to_have_value("initial")
         return page
