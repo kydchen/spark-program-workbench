@@ -136,6 +136,15 @@ def _commit(conn, key, week, before, data, *, explicit=False):
         mcp_history.persist_topic(conn, key, stamp, history[key])
 
 
+def flag_review(result, key, before, after, reason):
+    items = result.setdefault("agenda_review", [])
+    for item in items:
+        if item["topic_id"] == key:
+            item.update(before=before, after=after, reason=reason)
+            return
+    items.append(dict(topic_id=key, before=before, after=after, reason=reason))
+
+
 def catch_up(store, board, topics, result, *, fetch, clock):
     """A Notion cursor may already reach the newest reply while the agenda lags."""
     week = meeting_agenda.week_start(clock())
@@ -184,7 +193,10 @@ def catch_up(store, board, topics, result, *, fetch, clock):
                         state = review_materials.status(conn, key, week)
                         if state["complete"] and not state["pending"] and state["latest_floor"] == latest:
                             continue
-                    raise
+                    if fetch is not None:
+                        raise  # Legacy mode has no independently archived observation.
+                    flag_review(result, key, floor, latest, "已有处理记录，原评审依据已保留")
+                    continue
             legacy.merge_scanned_topic(key, *data)
             result.setdefault("agenda_updates", []).append(dict(topic_id=key, before=floor, after=latest))
         except _KeepOriginal as exc:

@@ -27,6 +27,8 @@ DETACHED = (
     "meeting_integrity", "minutes_authority", "personal_ai", "committee_tasks_frontend",
     "live_meeting", "review_queue_identity",
     "cellcat_replay", "matters_replay", "review_topic_refresh",
+    "stage_consistency", "stage_consistency_ui",
+    "grant_history", "funds_summary", "public_receipts", "funds_summary_ui", "history_coverage",
     "lifecycle_migration", "lifecycle_reviews", "lifecycle_replay", "project_lifecycle", "project_lifecycle_ui",
     "review_focus", "review_focus_ui", "mcp_review_focus",
     "review_deadlines", "review_matters_ui", "talk_follow_ui",
