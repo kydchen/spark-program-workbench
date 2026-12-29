@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # This additional profile verifies the standalone runtime and its compatibility
 # with existing committee workflows. Always run the complete default suite too.
 DETACHED = (
+    "source_archive", "source_chain", "source_compare", "source_facts", "source_talk", "source_payments",
     "independent_continuity", "fund_ledger", "ledger_proof", "ledger_import",
     "fund_delta", "fund_dispositions", "fund_increment", "execution_receipts",
     "history_reconciliation", "history_store", "fund_registry", "fund_review", "fund_review_http",
@@ -45,12 +46,14 @@ ARCHIVE_FIXTURES = frozenset({
 })
 
 
-def run(path, *, detached=False):
+def run(path, *, detached=False, public_sources=None):
     with tempfile.TemporaryDirectory() as temp:
         env = {k: os.environ[k] for k in ("PATH", "LANG", "SYSTEMROOT", "HOME", "USERPROFILE")
                if k in os.environ}
         env.update(SPARK_DATA_DIR=temp, PYTHONDONTWRITEBYTECODE="1",
                    PYTHONPATH=os.pathsep.join(map(str, (ROOT, ROOT / "tests"))))
+        if path.stem == "test_source_chain" and public_sources is not None:
+            env["SPARK_CHAIN_ARCHIVE"] = str(public_sources.resolve() / "chain")
         if detached:
             env["SPARK_NOTION_MODE"] = "off"
         browser = os.getenv("SPARK_TEST_CHROMIUM") or shutil.which("chromium")
@@ -79,6 +82,8 @@ def run(path, *, detached=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--detached", action="store_true", help="Run the additional Notion-off profile")
+    parser.add_argument("--public-sources", type=Path, help="Add the real offline CKB and Ethereum archive replay")
+    parser.add_argument("--workers", choices=range(1,5), default=4, type=int)
     args = parser.parse_args()
     if args.detached:
         modules = [ROOT / "tests" / f"test_{name}.py" for name in DETACHED]
@@ -88,8 +93,8 @@ def main():
             raise SystemExit("No tests discovered")
         modules.append(ROOT / "tests/architecture_checks.py")
     total = failures = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        for name, count, error in pool.map(partial(run, detached=args.detached), modules):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for name, count, error in pool.map(partial(run, detached=args.detached, public_sources=args.public_sources), modules):
             total += count
             failures += bool(error)
             print("FAIL" if error else "PASS", name, count, flush=True)
