@@ -280,11 +280,10 @@ BAR = """<div id="demo-bar"><b>仅本地演练 · 模拟数据</b>
 
 CSS = """
 #demo-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-#demo-bar b{color:#bdf767}#demo-role{width:auto}
+#demo-bar b{color:var(--blue)}#demo-role{width:auto}
 .topbar{height:auto;min-height:70px;flex-wrap:wrap}
-.nav-item:not([data-view=overview],[data-view=meeting-items],[data-view=meetings],[data-view=review],[data-view=templates]),
 #view-overview>.metrics,#view-overview>.grid-2,#view-overview>section:not(#committeeTasks),
-#liaisonCorpusSync,#taskFromTemplate,#draftFromTemplate,.top-actions,#reviewFloat,[data-live-action=float],#miFollowControl,#miDetailFloat,#miRefresh,
+#liaisonCorpusSync,#taskFromTemplate,#draftFromTemplate,.top-actions,#extensionStoreOpen,#logout,#reviewFloat,[data-live-action=float],#miFollowControl,#miDetailFloat,#miRefresh,
 .live-opt:has(#liveAuto),.live-opt:has(#liveLink),a[href^="https://"],.spark-voice,#newMeeting,#importMeetingText,#importMeetings{display:none!important}
 #demo-help{margin:0 0 1rem;line-height:1.7}
 """

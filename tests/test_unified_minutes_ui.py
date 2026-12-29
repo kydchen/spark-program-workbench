@@ -48,6 +48,7 @@ class WeeklyPage(unittest.TestCase):
         p.set_default_timeout(5000)
         p.goto(self.base)
         p.locator('#meetingList button[data-week]').wait_for(state='attached')
+        p.click('#nav [data-section=meeting]')
         p.locator('.nav-item[data-view=meetings]').click()
         p.locator('.wm-row').first.wait_for()
 
@@ -74,6 +75,17 @@ class WeeklyPage(unittest.TestCase):
     def row(self, name):
         return self.page.locator('.wm-row').filter(has=self.page.locator('.wm-toggle', has_text=name))
 
+    def test_expanded_decision_guide_fits_the_meeting_page(self):
+        p = self.page
+        guide = p.locator('#view-meetings .week-guide')
+        guide.locator('summary').click()
+        self.assertTrue(guide.locator('table').is_visible())
+        for width in (320, 390, 768, 1024, 1180, 1366):
+            with self.subTest(width=width):
+                p.set_viewport_size(dict(width=width, height=800))
+                self.assertTrue(guide.evaluate("el=>el.scrollWidth<=el.clientWidth+1"))
+                self.assertTrue(p.evaluate("document.documentElement.scrollWidth<=innerWidth+1"))
+
     def test_minutes_follows_agenda_in_committee_navigation(self):
         nav = self.page.locator(".nav-item[data-view]")
         order = nav.evaluate_all("buttons => buttons.map(button => button.dataset.view)")
@@ -87,6 +99,7 @@ class WeeklyPage(unittest.TestCase):
             db.execute("UPDATE users SET role=?,forum_username=? WHERE username='operator'", (role, api.A))
         p = self.page
         p.reload()
+        p.click('#nav [data-section=meeting]')
         p.locator('.nav-item[data-view=meetings]').click()
         p.locator('.wm-row').first.wait_for()
         self.assertFalse(p.evaluate('state.can_confirm_week'))

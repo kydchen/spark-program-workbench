@@ -10,24 +10,57 @@
   <link rel="stylesheet" href="/static/member_tour.css">
   <script src="/static/member_tour.js"></script>
   <script src="/static/partial_settlement.js"></script>
-<link rel="stylesheet" href="/static/committee_tasks.css">
+  <link rel="stylesheet" href="/static/committee_tasks.css">
   <link rel="stylesheet" href="/static/writing_review.css">
+  <link rel="stylesheet" href="/static/workspace.css">
 </head>
 <body>
 <aside class="sidebar"><div class="brand"><span class="brand-dot"></span><div><strong>Spark Program</strong><small>Operations Workbench</small></div></div>
-<nav id="nav">
-<button class="nav-item active" data-view="overview"><span>⌂</span>总览</button><button class="nav-item" data-view="tasks"><span>✓</span>任务</button><button class="nav-item" data-view="board"><span>▦</span>项目看板</button><button class="nav-item" data-view="timeline"><span>◷</span>时间线</button><button class="nav-item nav-priority" data-view="meeting-items"><span>♜</span>上会项目</button><button class="nav-item" data-view="meetings"><span>◫</span>会议纪要</button><button class="nav-item" data-view="draft"><span>✦</span>AI 起草</button><button class="nav-item nav-priority nav-review" data-view="review"><span>✉</span>审阅队列<i id="reviewNavBadge" class="nav-badge" hidden></i></button><button class="nav-item" data-view="templates"><span>▤</span>回复模板</button><button class="nav-item" data-view="links"><span>↗</span>常用链接</button><button class="nav-item" data-view="knowledge"><span>◇</span>知识库</button><button class="nav-item" data-view="notion"><span>Ｎ</span>Notion 同步</button><button class="nav-item" data-view="audit"><span>⌁</span>审计记录</button><button class="nav-item" data-view="settings"><span>⚙</span>设置</button>
-</nav><div class="sidebar-foot"><span id="userBadge">local-admin</span><small>仅本机访问</small></div></aside>
-<div class="shell"><header class="topbar"><div><p class="eyebrow" id="sectionEyebrow">WORKBENCH</p><h1 id="sectionTitle">工作台总览</h1>
+<nav id="nav" aria-label="主导航">
+  <button type="button" class="workspace-link active" aria-current="true" data-section="desk" data-label="WORKBENCH"><svg aria-hidden="true" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round" viewBox="0 0 24 24"><path d="M3 6l2 2 4-4M12 6h9M3 16l2 2 4-4M12 16h9"/></svg><span>工作台</span></button>
+  <span class="workspace-caption" hidden>按业务查找</span>
+  <button type="button" class="workspace-link" hidden data-section="projects" data-label="PROJECTS"><svg aria-hidden="true" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M3 10h18"/></svg><span>项目</span></button>
+  <button type="button" class="workspace-link" hidden data-section="meeting" data-label="MEETINGS"><svg aria-hidden="true" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round" viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z M7 3v4m10-4v4M3 10h18M8 15h3"/></svg><span>会议</span></button>
+  <button type="button" class="workspace-link" hidden data-section="reply" data-label="REPLIES"><svg aria-hidden="true" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round" viewBox="0 0 24 24"><path d="M20 5H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1Z M3 6l9 7 9-7"/></svg><span>回复</span><span id="reviewIndicators"><i id="reviewNavBadge" class="nav-badge" title="全部评审期内待我审阅的稿件" hidden></i></span></button>
+  <button type="button" class="workspace-link" hidden data-section="more" data-label="MORE"><svg aria-hidden="true" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg><span>更多</span></button>
+</nav>
+<details class="sidebar-foot" id="accountTools" open>
+  <summary><span id="userBadge">local-admin</span><small>仅本机访问</small><span class="account-label">帮助与账号</span></summary>
+  <div class="account-actions">
+    <button type="button" id="memberGuide" data-committee-only hidden data-spark-tour="auto" aria-haspopup="dialog">
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></svg>新手教程
+  </button>
+    <a id="extensionStoreOpen" class="button-link" href="https://chromewebstore.google.com/detail/fkdbkeddijpafgflnjnmapilkhnagkca" target="_blank" rel="noopener noreferrer" aria-label="安装/更新扩展（在新标签页打开 Chrome 应用商店）" data-committee-only><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6V4a3 3 0 0 1 6 0v2h5v5h1a2.5 2.5 0 0 1 0 5h-1v5h-6v-1a2.5 2.5 0 0 0-5 0v1H3v-6h1a2.5 2.5 0 0 0 0-5H3V6z"/></svg>安装/更新扩展</a>
+    <button id="logout" type="button" hidden>退出钱包登录</button>
+  </div>
+</details>
+</aside>
+<div class="shell"><header class="topbar"><div><p class="eyebrow" id="sectionEyebrow">WORKBENCH</p><h1 id="sectionTitle">工作台</h1>
     <details id="scanState" hidden>
       <summary id="scanSummary" aria-live="polite">论坛扫描记录</summary>
       <div id="scanInfo" class="panel"></div>
     </details></div>
-  <button type="button" id="memberGuide" data-committee-only hidden data-spark-tour="auto" aria-haspopup="dialog">
-    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></svg>新手教程
-  </button>
-  <div class="top-actions"><span id="connection" class="badge">检查中</span><a id="extensionStoreOpen" class="button-link" href="https://chromewebstore.google.com/detail/fkdbkeddijpafgflnjnmapilkhnagkca" target="_blank" rel="noopener noreferrer" aria-label="安装/更新扩展（在新标签页打开 Chrome 应用商店）" data-committee-only><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6V4a3 3 0 0 1 6 0v2h5v5h1a2.5 2.5 0 0 1 0 5h-1v5h-6v-1a2.5 2.5 0 0 0-5 0v1H3v-6h1a2.5 2.5 0 0 0 0-5H3V6z"/></svg>安装/更新扩展</a><button id="refresh" class="primary" data-committee-only title="扫描论坛并准备本地任务，不向 Notion 写入">扫描新提案和更新</button><button type="button" id="aiInbox" hidden>AI 待确认</button><button id="logout" type="button" hidden>退出钱包登录</button></div></header><main>
-<section class="view active" id="view-overview"><div class="metrics"><article data-committee-only><span>待处理任务</span><strong id="mOpen">—</strong></article><article><span>进行中项目</span><strong id="mProgress">—</strong></article><article data-committee-only><span>等待上会</span><strong id="mMeeting">—</strong></article><article data-committee-only><span>Notion 已核验</span><strong id="mVerified">—</strong></article></div><section id="committeeTasks" class="panel" aria-label="委员待办" hidden></section><div class="grid-2"><section class="panel" data-committee-only><div class="panel-head"><h2>最近任务</h2><button data-jump="tasks">查看全部</button></div><div id="recentTasks" class="stack"></div></section><section class="panel"><div class="panel-head"><h2>最近项目动态</h2><button data-jump="timeline">打开时间线</button></div><div id="overviewTimeline" class="compact-table"></div></section></div><section class="panel" data-committee-only><div class="panel-head"><h2>同步状态</h2><button data-jump="notion">查看详情</button></div><div id="recentJobs" class="stack"></div></section></section>
+  <nav id="sectionNav" aria-label="工作台子页" hidden>
+    <button type="button" class="nav-item" data-group="desk" data-view="overview" hidden>待办</button>
+    <button type="button" class="nav-item" data-group="desk" data-view="tasks" hidden>任务管理</button>
+    <button type="button" class="nav-item" data-group="projects" data-view="board" hidden>项目看板</button>
+    <button type="button" class="nav-item" data-group="projects" data-view="timeline" hidden>项目时间线</button>
+    <button type="button" class="nav-item" data-group="meeting" data-view="meeting-items" hidden>上会项目</button>
+    <button type="button" class="nav-item" data-group="meeting" data-view="meetings" hidden>会议纪要</button>
+    <button type="button" class="nav-item" data-group="reply" data-view="draft" hidden>AI 起草</button>
+    <button type="button" class="nav-item" data-group="reply" data-view="review" hidden>审阅队列</button>
+    <button type="button" class="nav-item" data-group="reply" data-view="templates" hidden>回复模板</button>
+    <button type="button" class="nav-item" data-group="more" data-view="settings" hidden>设置</button>
+    <button type="button" class="nav-item" data-group="more" data-view="links" hidden>常用链接</button>
+    <button type="button" class="nav-item" data-group="more" data-view="knowledge" hidden>知识库</button>
+    <button type="button" class="nav-item" data-group="more" data-view="notion" hidden>Notion 同步</button>
+    <button type="button" class="nav-item" data-group="more" data-view="audit" hidden>审计记录</button>
+  </nav>
+  <div class="top-actions"><span id="connection" class="badge">检查中</span><button id="refresh" class="primary" data-committee-only title="扫描论坛并准备本地任务，不向 Notion 写入">扫描新提案和更新</button><button type="button" id="aiInbox" hidden>AI 待确认</button></div></header><main>
+<section class="view active" id="view-overview">
+<section id="committeeTasks" class="panel" aria-label="委员待办" hidden></section>
+<div class="metrics"><article data-committee-only><span>任务页未完成</span><strong id="mOpen">—</strong></article><article><span>进行中项目</span><strong id="mProgress">—</strong></article><article data-committee-only><span>等待上会</span><strong id="mMeeting">—</strong></article><article data-committee-only><span>Notion 已核验</span><strong id="mVerified">—</strong></article></div>
+<div class="grid-2"><section class="panel" data-committee-only><div class="panel-head"><h2>最近任务</h2><button data-jump="tasks">查看全部</button></div><div id="recentTasks" class="stack"></div></section><section class="panel"><div class="panel-head"><h2>最近项目动态</h2><button data-jump="timeline">打开时间线</button></div><div id="overviewTimeline" class="compact-table"></div></section></div><section class="panel" data-committee-only><div class="panel-head"><h2>同步状态</h2><button data-jump="notion">查看详情</button></div><div id="recentJobs" class="stack"></div></section></section>
 <section class="view" id="view-tasks"><details class="panel" id="recordTasks" hidden></details><div class="toolbar"><input id="taskSearch" placeholder="搜索任务、项目或类型"><select id="taskFilter"><option value="open">未完成</option><option value="all">全部</option><option value="done">已完成</option><option value="archive">旧预审归档</option></select><button id="addTask" class="primary">新增任务</button></div>
 <section class="panel" id="archivedTasks" hidden>
 <div class="panel-head"><h2>旧预审任务归档</h2><button id="exportTaskArchive">导出归档 JSON</button></div>
@@ -781,7 +814,8 @@
   <div id="phraseCards"></div>
 </div>
 <section id="toast" class="toast" hidden></section><dialog id="aiDialog" aria-labelledby="aiTitle"></dialog><script src="/static/committee_ai.js"></script><script src="/static/talk_brief.js"></script><script src="/static/forum_scan.js"></script>
-<script src="/static/writing_review.js"></script><script src="/static/committee_tasks.js"></script><script src="/static/app.js"></script><script src="/static/review_phrases.js"></script>
+<script src="/static/writing_review.js"></script><script src="/static/committee_tasks.js"></script>
+<script src="/static/app.js"></script><script src="/static/review_phrases.js"></script>
 <script src="/static/publication_work.js"></script>
 <script src="/static/meeting_voice.js"></script>
 <script src="/static/minutes_table.js"></script>
