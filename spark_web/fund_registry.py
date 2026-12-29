@@ -122,7 +122,7 @@ def _add(counts, cell):
         counts["token_capacity"] += cell["capacity"]
 
 
-def project(capture, registry, audit):
+def project(capture, registry, audit, *, payout_basis=None):
     """Project already audited observations into reviewed rounds without posting.
 
     The caller supplies the internally generated audit, never a client report.
@@ -173,6 +173,8 @@ def project(capture, registry, audit):
             category = "paid"
         else:
             continue
+        if payout_basis is not None and cell["asset"] == "CKB":
+            payout_basis.setdefault(projects[wallet], {})[key] = (block, category, cell["capacity"])
         paid.add(key)
         _add(totals[wallet][category], cell)
         # The missing item is an old index entry, never a missing payment.

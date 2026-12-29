@@ -518,6 +518,11 @@ def audit_capture(capture):
     tracked = projects | {main}
     spent = _boundary(rows, capture["previous_outputs"], tracked)
     for raw in capture["transactions"]:
+        # Normalized spending records may omit script bytes. When present they
+        # must agree with the independently checked parent output.
+        for cell in raw["inputs"]:
+            if "type" in cell or "data" in cell:
+                _verify_output(cell)
         for out in raw["outputs"]:
             _verify_output(out)
     for out in capture["previous_outputs"]:

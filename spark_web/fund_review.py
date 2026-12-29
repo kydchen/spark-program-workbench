@@ -26,7 +26,8 @@ def policy():
     """Committee accounting convention. This is not a statement of exchange rates."""
     return dict(settlement_asset="CKB", historical_assets=["USDI", "USDT"],
                 conversion_path=["USDI", "USDT", "CKB"], conversion_basis="committee_statement",
-                derive_balance_from_conversion=False, posting_allowed=False)
+                derive_balance_from_conversion=False, posting_allowed=False,
+                payment_execution="external", payment_authorized=False)
 
 
 def _topic_for(row, wallets):
@@ -37,11 +38,22 @@ def _topic_for(row, wallets):
     return next(iter(addresses)) if len(addresses) == 1 else ""
 
 
-def prepare(capture, registry, tracked=None):
+def prepare(capture, registry, tracked=None, *, dispositions=None, receipts=None):
     """Join immutable observations and reviewed address evidence without moving funds."""
     from . import fund_registry, history_reconciliation
     audit = history_reconciliation.audit_capture(capture)
-    mapped = fund_registry.project(capture, registry, audit)
+    basis = {} if dispositions is not None else None
+    mapped = fund_registry.project(capture, registry, audit, payout_basis=basis)
+    provenance = {}
+    if dispositions is not None:
+        from . import fund_dispositions
+        provenance = fund_dispositions.apply(capture, registry, audit, mapped, dispositions, basis)
+    verified = []
+    if receipts is not None:
+        from . import execution_receipts
+        verified = execution_receipts.verify(capture, registry, receipts)
+        if verified:
+            provenance.update(receipt_count=len(verified), receipts_digest=checksum(receipts))
     wallets = {p["wallet"]: topic for topic, p in mapped["projects"].items()}
     txs = {t["tx_hash"].lower(): t for t in capture["transactions"]}
     refs = {r["id"]: r for r in capture.get("references", [])}
@@ -80,7 +92,7 @@ def prepare(capture, registry, tracked=None):
             if status in {"Completion", "Closure"} and audit["wallets"][projection["wallet"]]["live_cells"]:
                 issues.append(dict(code="closed_with_balance", topic_id=t, tx_hash="", index=None,
                                    detail=dict(status=status, balance_ckb=projection["balance_ckb"])))
-    batch = dict(digest=audit["evidence_digest"], registry_digest=checksum(registry),
+    batch = dict(**provenance, digest=audit["evidence_digest"], registry_digest=checksum(registry),
                  transactions=audit["transactions"], max_block=max(t["block"] for t in txs.values()),
                  roundings=audit["first_payment_roundings"], differences=audit["reference_differences"],
                  fee_warning_shannons=audit["fee_warning_shannons"],
@@ -92,7 +104,10 @@ def prepare(capture, registry, tracked=None):
         identifier = checksum([batch, item])
         ledger.require(identifier not in index, "重复复核项")
         index[identifier] = dict(item, issue_id=identifier)
-    return dict(batch=batch, projects=mapped["projects"], issues=[index[k] for k in sorted(index)])
+    result = dict(batch=batch, projects=mapped["projects"], issues=[index[k] for k in sorted(index)])
+    if verified:
+        result["execution_outputs"] = verified
+    return result
 
 
 def add_decision_checks(preview, records):
@@ -122,8 +137,14 @@ def add_decision_checks(preview, records):
     preview["issues"].sort(key=lambda i: i["issue_id"])
 
 
-def sources(preview, registry):
+def sources(preview, registry, *, dispositions=None):
     """A single transaction imports these alongside existing immutable facts."""
+    ledger.require(checksum(registry) == preview["batch"].get("registry_digest"), "钱包登记与已校验批次不一致")
+    if "dispositions_digest" in preview["batch"] or dispositions is not None:
+        ledger.require(dispositions is not None and checksum(dispositions) == preview["batch"].get("dispositions_digest"),
+                       "复核说明与已校验批次不一致")
+        for row in dispositions["items"]:
+            yield dict(ref="review/disposition/"+checksum(row), kind="review_disposition", topic=row["topic_id"], body=row)
     yield dict(ref="review/batch", kind="review_batch", topic="", body=preview["batch"])
     for topic, data in preview["projects"].items():
         yield dict(ref="review/project/"+topic, kind="review_project", topic=topic, body=data)
