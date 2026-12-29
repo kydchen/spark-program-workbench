@@ -80,6 +80,7 @@ def configure(conn, current, data, records, actor, now):
         raise ReviewConflict("会议日程已变化，请刷新后核对")
     if selected["status"] in ("finished", "live") or cal.live_week(conn, "") == current:
         raise ReviewConflict("会议进行中或本期已结束，不能修改补评时段")
+    cal.assert_open(conn, owner, now)
     if selected["status"] != "cancelled" and not selected["changed"]:
         raise ReviewConflict("请先临时取消本期会议或调整会议时间")
     window = interval(owner, data)
@@ -100,7 +101,9 @@ def on_sync(conn, current, read, now):
     # the forum's late Tuesday material has arrived. Never run on a GET.
     owner = cal.earlier(current)
     row = cal.get(conn, cal.EVENT+owner)
-    if not row.get("window") or row.get("status") == "finished" or cal.live_week(conn, ""):
+    end = cal._cutoff(owner, row)
+    if (not row.get("window") or row.get("status") == "finished" or cal.live_week(conn, "")
+            or (end and cal._now(now) >= end)):
         return
     records = read(connection=conn)
     _, checks = _plan(conn, owner, current, row["window"], records)
@@ -114,6 +117,10 @@ def submission_routes(conn, current, links, now):
     owner = cal.earlier(current)
     event = cal.get(conn, cal.EVENT+owner)
     window = event.get("window")
+    end = cal._cutoff(owner, event)
+    if end and cal._now(now) >= end:
+        return {topic: cal._handoff(owner) if link.get("week") == owner else link
+                for topic, link in links.items()}
     if window and contains(window, now) and event.get("status") != "finished":
         return links
     result = dict(links)
@@ -133,7 +140,9 @@ def begin_independent(conn, current, topic, now):
     boundary. Its number was reserved by the weekly rollover and never used as
     an independent round. A concurrent change invalidates the client's material.
     """
-    if not cal.get(conn, pairs._key(topic, current)).get("window"):
+    owner = cal.earlier(current)
+    finished = cal.closed_for(cal.get(conn, cal.EVENT+owner), topic)
+    if not cal.get(conn, pairs._key(topic, current)).get("window") and not finished:
         # A pre-window continuation may still be in the old routing index.
         # Retire that pointer as soon as a separate later submission is accepted.
         links = cal.get(conn, cal.LINKS+current)
@@ -144,7 +153,7 @@ def begin_independent(conn, current, topic, now):
             cal.put(conn, cal.LINKS+current, links)
         return
     pair = pairs.links(conn).get((current, topic))
-    if not pair or pair["later"] != current or not pair.get("window"):
+    if not pair or pair["later"] != current or not (pair.get("window") or finished):
         return
     if cal.input_routes(conn, current, now).get(topic, {}).get("week"):
         raise ReviewConflict("补评归属刚刚变化，请刷新后再提交")
@@ -152,6 +161,6 @@ def begin_independent(conn, current, topic, now):
         raise ReviewConflict("会议进行中，请刷新后再提交")
     info = agenda_rounds.read(conn, topic, current)
     number = info["number"]
-    agenda_rounds.archive(conn, topic, current, info, now, "补评时段外的新意见")
+    agenda_rounds.archive(conn, topic, current, info, now, "原期已结束，本期独立评审" if finished else "补评时段外的新意见")
     info.update(number=number, separate_since=now)
     agenda_rounds.write(conn, topic, current, info)

@@ -42,12 +42,90 @@ def live_week(conn, fallback):
     return row[0] if row else fallback
 
 
+def _cutoff(week, row):
+    """An exclusive Beijing deadline. Only cancelled meetings are timed."""
+    if row.get("status") != "cancelled":
+        return None
+    if row.get("window"):
+        end = datetime.fromisoformat(row["window"]["end"]) + timedelta(minutes=1)
+    else:
+        # A postponed meeting can itself be cancelled after the original
+        # Wednesday. Never record a closure predating that cancellation.
+        start = max(week, meeting_agenda.week_start(row["cancelled_at"])) if row.get("cancelled_at") else week
+        end = datetime.fromisoformat(start) + timedelta(days=7)
+    return end.replace(tzinfo=ZONE)
+
+
+def _now(stamp):
+    value = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if value.tzinfo is None:
+        raise ValueError("评审时间缺少时区")
+    return value.astimezone(ZONE)
+
+
+def closed_for(row, topic=None):
+    """Ending live discussion can explicitly defer selected agenda topics.
+
+    An asynchronous close only keeps a handoff list. It never reopens an old
+    ballot. Only a real meeting's unfinished seats retain their old owner.
+    """
+    return row.get("status") == "finished" and not (
+        topic and row.get("started_at") and not row.get("cancelled_at")
+        and topic in row.get("deferred_topics", row.get("keep", ())))
+
+
+def assert_open(conn, week, now=None, *, topic=None):
+    """A timer is not a write barrier. Check again under the writer's lock."""
+    row = get(conn, EVENT + week)
+    end = _cutoff(week, row)
+    if closed_for(row, topic) or (now and end and _now(now) >= end):
+        raise ReviewConflict("本期评审已结束，请保留输入，到新一期核对未完成事项")
+
+
+def _due(conn, now):
+    # Old untagged cancellations are eligible only during the adjacent week.
+    # A newly scheduled one can be recovered even after a longer outage.
+    stamp = _now(now)
+    previous = earlier(meeting_agenda.week_start(now))
+    live = live_week(conn, "")
+    for key, raw in conn.execute("SELECT key,value FROM meta WHERE key GLOB 'committee_event:*' ORDER BY key"):
+        week, row = key[len(EVENT):], json.loads(raw)
+        if week == live or (week < previous and not row.get("auto_close")):
+            continue
+        end = _cutoff(week, row)
+        if end and stamp >= end:
+            yield week, end
+
+
+def close_due(store, now, read):
+    """Commit once per period, including after a restart without a web client.
+
+    Computing the preview and writing the event share the same snapshot.
+    There is no meeting confirmation, publication, payment or vote write here.
+    """
+    with store.read_snapshot() as conn:
+        if not next(_due(conn, now), None):
+            return []
+    closed = []
+    with store.transaction() as conn:
+        for week, end in list(_due(conn, now)):
+            work = check_work(conn, week, read(connection=conn))
+            finish(conn, week, end.isoformat(), work["keep"], automatic=True)
+            store.audit_in(conn, "scheduler", "meeting_calendar_auto_finish", week,
+                           dict(week=week, deadline=end.isoformat(), processed_at=now,
+                                keep=work["keep"], work_version=work["work_version"]))
+            closed.append(week)
+    return closed
+
+
 def event(conn, week, rule=None):
     rule = rule or get(conn, RULE) or DEFAULTS
     data = get(conn, EVENT + week)
     when = data.get("override") or data.get("scheduled") or planned(week, rule)
+    cutoff = _cutoff(week, data)
     return dict(week=week, end=str(date.fromisoformat(week)+timedelta(days=6)),
                 planned=when, status=data.get("status", "scheduled"),
+                auto_finish_at=cutoff.isoformat() if cutoff else "", auto_finished=bool(data.get("auto_finished")),
                 changed=bool(data.get("override")), started_at=data.get("started_at", ""),
                 finished_at=data.get("finished_at", ""), window=data.get("window"), revision=checksum([week, rule, data]))
 
@@ -116,10 +194,27 @@ def session_summary(data):
     return title + ("（北京时间）" if dated else "")
 
 
-def finish(conn, week, at, keep):
+def _suspended(conn, week):
+    from . import review_materials
+    return {topic for topic, in conn.execute("SELECT topic_id FROM agenda_rounds WHERE week=?", (week,))
+            if review_materials.suspended(conn, topic, week)}
+
+
+def finish(conn, week, at, keep, *, automatic=False):
+    from . import review_matters
     data = get(conn, EVENT+week)
+    if data.get("status") == "finished":
+        return
     data.setdefault("scheduled", event(conn, week)["planned"])
-    data.update(status="finished", finished_at=at, keep=sorted(set(keep)))
+    # Unresolved topics are a work list, never permission to write old ballots.
+    suspended = _suspended(conn, week)
+    retained = set(keep)
+    pending = retained | review_matters.unfinished(conn, week) | suspended
+    if data.get("started_at") and not data.get("cancelled_at"):
+        data["deferred_topics"] = sorted(retained)
+    data.update(status="finished", finished_at=at, keep=sorted(pending), suspended=sorted(suspended),
+                auto_finished=automatic)
+    review_matters.freeze(conn, week, data)
     put(conn, EVENT+week, data)
 
 
@@ -140,6 +235,7 @@ def change(conn, week, data, at, *, keep=()):
         return
     if selected["status"] in ("live", "finished"):
         raise ReviewConflict("会议进行中或本期已结束，不能修改日程")
+    assert_open(conn, target, at)
     if action == "finish":
         finish(conn, target, at, keep)
         return
@@ -157,9 +253,9 @@ def change(conn, week, data, at, *, keep=()):
         row.update(override=override, status="scheduled")
     elif action == "cancel":
         row.setdefault("scheduled", selected["planned"])
-        row.update(status="cancelled", cancelled_at=at)
+        row.update(status="cancelled", cancelled_at=at, auto_close=True)
     elif action == "restore":
-        for key in ("status", "scheduled", "override", "cancelled_at", "window", "window_actor"):
+        for key in ("status", "scheduled", "override", "cancelled_at", "window", "window_actor", "auto_close"):
             row.pop(key, None)
     else:
         raise ValueError("未知会议安排")
@@ -228,7 +324,8 @@ def open_pre_reviews(conn, week):
     previous = earlier(week)
     period = get(conn, EVENT+previous)
     origins = get(conn, LINKS+previous)
-    candidates = set(period.get("due", [])) | {k for k, v in origins.items() if v.get("week")}
+    candidates = set(period.get("due", [])) | set(period.get("keep", [])) | {
+        k for k, v in origins.items() if v.get("week")}
     for topic in sorted(candidates):
         source = origins.get(topic, {}).get("week", previous)
         owner = get(conn, EVENT+source)
@@ -311,7 +408,9 @@ def capture(conn, week, agenda, *, cached_only=False):
                              and not card.get("review_optional"))):
                 continue
             event_data = prev if source == previous else get(conn, EVENT+source)
-            if event_data.get("status") == "finished" and topic not in event_data.get("keep", []):
+            if closed_for(event_data, topic):
+                if topic in event_data.get("keep", ()):
+                    updated[topic] = _handoff(source)
                 continue
             before = agenda_rounds.read(conn, topic, source)
             if not before or obj["bucket"] != before["bucket"] or not eligible(conn, topic, source, before):
@@ -341,6 +440,10 @@ def capture(conn, week, agenda, *, cached_only=False):
         put(conn, EVENT+week, current)
 
 
+def _handoff(week):
+    return dict(from_week=week, separate=True, reason="原期评审已结束，未完成事项转入本期，请核对原意见")
+
+
 def routes(conn, week):
     """Resolve publication and completion changes even between forum synchronizations."""
     links = get(conn, LINKS+week)
@@ -351,7 +454,9 @@ def routes(conn, week):
             result[topic] = link
             continue
         period = get(conn, EVENT+source)
-        if period.get("status") == "finished" and topic not in period.get("keep", []):
+        if closed_for(period, topic):
+            if topic in period.get("keep", ()):
+                result[topic] = _handoff(source)
             continue
         info = agenda_rounds.read(conn, topic, source)
         latest = agenda_rounds.read(conn, topic, week)
@@ -360,7 +465,20 @@ def routes(conn, week):
                 and info.get("number") == link["number"] and eligible(conn, topic, source, info)):
             result[topic] = link
     from .review_reconcile import apply_routes
-    return apply_routes(conn,week,result)
+    apply_routes(conn,week,result)
+    # A manual or windowed association remains in the original minutes.
+    # Its linkage cannot turn a finished period back into a ballot target.
+    for topic, link in list(result.items()):
+        owner = link.get("week")
+        if owner and closed_for(get(conn, EVENT+owner), topic):
+            result[topic] = _handoff(owner)
+    prior = earlier(week)
+    period = get(conn, EVENT+prior)
+    if period.get("status") == "finished":
+        for topic in period.get("keep", ()):
+            if closed_for(period, topic):
+                result.setdefault(topic, _handoff(prior))
+    return result
 
 
 def input_routes(conn, week, now=None):
@@ -389,6 +507,7 @@ def validate_target(conn, topic, current, requested, data, now=None, *, member=N
     """A stale UI must never write through to a different round or end a later one."""
     from . import review_window, storage
     now = now or storage.utcnow()
+    assert_open(conn, requested, now, topic=topic)
     link = input_routes(conn, current, now).get(topic, {})
     owner = link.get("week", current)
     info = agenda_rounds.read(conn, topic, requested)
@@ -425,26 +544,45 @@ def start(conn, week, now):
 
 
 def check_work(conn, week, records):
-    from . import minutes_edit, minutes_view
+    from . import minutes_edit, minutes_view, review_matters
+    if not isinstance(week, str) or not re.fullmatch(r"\d{4}-\d\d-\d\d", week):
+        raise ValueError("请指定有效的评审期")
     weeks = records.get("weeks")
     if weeks is None:
         weeks = minutes_view.build(records["meetings"], records["records"], memos=minutes_edit.memos(conn))
         records["weeks"] = weeks
     items = next((w["rows"] for w in weeks if w["week"] == week), [])
     items = [r for r in items if r.get("topic_id") and not r["past_round"] and not r.get("continuation_week")]
-    pending, settled, waiting = [], 0, 0
+    suspended = _suspended(conn, week)
+    extra = review_matters.unfinished(conn, week) | suspended
+    # A pre-review can be on the roster before anyone has created a minutes
+    # row. Carry its topic once, without copying old votes to a new period.
+    untallied = set(get(conn, EVENT+week).get("due", ())) - {
+        r["topic_id"] for w in weeks if w["week"] == week for r in w["rows"] if not r["past_round"]}
+    for topic in untallied:
+        info = agenda_rounds.read(conn, topic, week)
+        if info.get("bucket") == "pre_review" and eligible(conn, topic, week, info):
+            extra.add(topic)
+    pending, settled, waiting = set(extra), 0, 0
     for r in items:
+        if r["topic_id"] in extra:
+            continue
         if r.get("status") in ("等待补充材料", "本周无更新", "无需回复", "等待更新"):
             waiting += 1
         elif (r.get("status") in ("已发布", "此前已发布", "已结项", "已拒绝", "已关闭", "已起草", "已关停")
               or (r.get("decision") and r.get("status") != "待核对")):
             settled += 1
         elif r["status"] != "沿用" or r.get("needs_reply"):
-            pending.append(r["topic_id"])
+            pending.add(r["topic_id"])
         else:
             waiting += 1
-    return dict(total=len(items), settled=settled, waiting=waiting, keep=pending,
-                work_version=checksum([(r["key"], r["revision"]) for r in items]))
+    matters = [tuple(r) for r in conn.execute("SELECT key,value FROM meta WHERE key GLOB ? ORDER BY key",
+                                              (review_matters.PREFIX + week + ":*",))]
+    titles = {r["topic_id"]: r.get("project", "") for r in items}
+    version = checksum([[(r["key"], r["revision"]) for r in items], matters, sorted(pending), sorted(suspended)])
+    return dict(total=settled+waiting+len(pending), settled=settled, waiting=waiting, keep=sorted(pending),
+                carry_titles=[titles.get(t) or "#" + t for t in sorted(pending)],
+                work_version=version)
 
 
 def meeting_topics(agenda, week):

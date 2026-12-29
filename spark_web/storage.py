@@ -541,8 +541,9 @@ class Store:
                 "token": checksum([info, rows, posts]), "items": rows}
 
     def restart_agenda(self, topic, week, token, actor):
-        from . import review_reconcile
+        from . import review_reconcile, review_calendar
         with self.transaction() as conn:
+            review_calendar.assert_open(conn, week)
             review_reconcile.guard(conn, topic, week, archive=True)
             info = agenda_rounds.read(conn,topic,week)
             posts = agenda_rounds.publications(conn,topic,week)
@@ -581,8 +582,10 @@ class Store:
         with self.transaction() as conn:
             if guard:
                 guard(conn)
-            from . import review_reconcile
+            from . import review_reconcile, review_materials, review_calendar
+            review_calendar.assert_open(conn, week, topic=topic_id)
             review_reconcile.guard(conn,topic_id,week)
+            review_materials.guard(conn, topic_id, week)
             info = agenda_rounds.read(conn,topic_id,week)
             if round_number is not None and round_number != info.get("number",1):
                 raise ReviewConflict("评审轮次已变化，请刷新意见")
@@ -602,6 +605,7 @@ class Store:
                     info["execution_ballots"].pop(username)
                     info.get("execution_targets", {}).pop(username, None)
                     agenda_rounds.write(conn, topic_id, week, info)
+            agenda_rounds.record_basis(conn, topic_id, week, info, username, note_only)
             conn.execute("""INSERT INTO meeting_opinions VALUES(?,?,?,?,?,?)
                           ON CONFLICT(topic_id, week, username) DO UPDATE
                           SET decision=excluded.decision, note=excluded.note, updated_at=excluded.updated_at""",

@@ -26,6 +26,8 @@ DETACHED = (
     "committee_payment_followup", "meeting_demo", "review_publication",
     "meeting_integrity", "minutes_authority", "personal_ai", "committee_tasks_frontend",
     "live_meeting", "review_queue_identity",
+    "cellcat_replay", "matters_replay", "review_topic_refresh",
+    "review_deadlines", "review_matters_ui", "talk_follow_ui",
 )
 
 

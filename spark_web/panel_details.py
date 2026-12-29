@@ -55,8 +55,15 @@ def remember_posts(conn, refreshed, *, snapshots=None):
         return
     if snapshots is None:
         snapshots = legacy.applicant_snapshot()
+    # A failed topic can be represented by its previous card so that the page
+    # stays usable. Never stamp that old card as a newer observation.
+    from . import forum_intake, review_calendar
+    failed = set(refreshed.get("failed_topics", ()))
+    for topic in failed:
+        review_calendar.put(conn, forum_intake.REVIEW_FAILURE + topic,
+                            dict(at=stamp, reason="跟帖未完整获取，请更新本项目重试"))
     for topic, signal in (refreshed.get("applicant_updates") or {}).items():
-        if signal.get("bucket") not in _BUCKETS or not _TOPIC.fullmatch(topic):
+        if topic in failed or signal.get("bucket") not in _BUCKETS or not _TOPIC.fullmatch(topic):
             continue
         floor = signal.get("latest_op_floor")
         posts = {post["floor"]: post["text"][:24000] for post in snapshots.get(topic, ())
