@@ -19,7 +19,7 @@ DETACHED = (
     "independent_continuity", "fund_ledger", "ledger_proof", "ledger_import",
     "fund_delta", "fund_dispositions", "fund_increment", "execution_receipts",
     "history_reconciliation", "history_store", "fund_registry", "fund_review", "fund_review_http",
-    "fund_query", "fund_query_http",
+    "fund_query", "fund_query_http", "history_query", "history_query_http",
     "standalone_core", "standalone_launcher", "standalone_tasks", "tracking_review_http",
     "terminal_followup", "execution_minutes_v230", "detached_runtime", "notion_off_scan", "forum_intake", "decision_store",
     "decision_audit", "backup_recovery", "mcp_timeline", "committee_contract",

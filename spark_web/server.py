@@ -2056,6 +2056,7 @@ def _disabled_integration(path):
 
 
 _FUND_READ_PATHS = ("/api/funds/overview", "/api/funds/alerts")
+_HISTORY_READ_PATHS = ("/api/history/projects", "/api/history/unassigned")
 
 
 def _fund_review_payload(raw):
@@ -2398,6 +2399,31 @@ class Handler(BaseHTTPRequestHandler):
         if not supplied or not secrets.compare_digest(supplied, session["csrf_token"]):
             raise PermissionError("CSRF 校验失败")
 
+    def _serve_history(self, parsed):
+        from . import history_query
+        session = self._session()
+        if not session or self._guest_session():
+            self.json(401, {"error": "请先登录工作台"})
+            return
+        if not _committee_access(session):
+            self.json(403, {"error": "仅限委员会成员查阅历史资料"})
+            return
+        if parsed.params or parsed.fragment:
+            self.json(400, {"error": "历史资料查询参数无效"})
+            return
+        try:
+            with STORE.read_snapshot() as conn:
+                conn.execute("PRAGMA query_only=ON")
+                result = history_query.query(conn, parsed.query, unassigned=parsed.path.endswith("/unassigned"))
+        except history_query.Conflict as exc:
+            self.json(409, {"error": str(exc)})
+        except history_query.Invalid as exc:
+            self.json(400, {"error": str(exc)})
+        except (ValueError, KeyError, TypeError, sqlite3.Error, RecursionError):
+            self.json(503, {"error": "历史资料校验失败，请核对备份", "recovery_required": True})
+        else:
+            self.json(200, result)
+
     def _serve_fund_reviews(self, parsed, *, write=False):
         from . import fund_review
         try:
@@ -2596,6 +2622,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.json(200, _tracking_view(project_tracking.load(), session))
             return
+        if path in _HISTORY_READ_PATHS:
+            return self._serve_history(parsed)
         if path == "/api/funds/reviews" or path in _FUND_READ_PATHS:
             return self._serve_fund_reviews(parsed)
         if path == "/api/funds/ledger":
@@ -3070,6 +3098,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path in _HISTORY_READ_PATHS:
+            self.json(405, {"error": "历史资料查询仅支持 GET"})
+            return
         if path in _FUND_READ_PATHS:
             self.json(405, {"error": "资金查询仅支持 GET"})
             return
