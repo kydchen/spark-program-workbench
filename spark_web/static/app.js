@@ -522,6 +522,7 @@ function renderBoard(){
     updateBoardPreReviewTools();
   });
   if(!isGuest())$$('#boardGrid .card').forEach(card=>{
+    window.SparkLifecycle?.boardButton(card);
     let clickTimer;
     card.onclick=event=>{
       if(event.target.closest('input,button,a,select,label'))return;
@@ -1409,6 +1410,7 @@ function openTrackingDetail(row,notice='',focusAgreement=false){
     const button=event.target.closest('button[data-action]');
     if(button&&canReviewTracking(row))confirmTrackingAction(row,button.dataset);
   };
+  window.SparkLifecycle?.mount($('#trackingDetailBody'),row.topic_id);
   if(row.update_agreement)renderTrackingAgreement(row,focusAgreement);
   if(!dialog.open)dialog.showModal();
   dialog.scrollTop=0;
@@ -3308,7 +3310,7 @@ let miDetailWindow=null,miPreferPictureInPicture=typeof window.documentPictureIn
 const miFollowControl=$('#miFollowControl'),miFollowToggle=$('#miFollowTalk'),miFollowStatus=$('#miFollowStatus');
 const miFollowInstall=$('#miFollowInstall'),reviewFloat=$('#reviewFloat');
 const miDetailFloors=$('#miDetailFloors'),miDetailsByTopic=new Map();
-let miFollowAvailable=false,miFollowTopic=null,miDetailSelection='',miPanelVersion='';
+let miFollowAvailable=false,miWindowScoped=false,miFollowTopic=null,miDetailSelection='',miPanelVersion='';
 let miKnownFloors=[];
 const TALK_ORIGIN='https://talk.nervos.org';
 
@@ -3316,7 +3318,7 @@ function talkFollowMessage(type,details={}){
   window.postMessage({source:'spark-workbench',type,...details},window.location.origin);
 }
 function miFollowingTalk(){
-  if(globalThis.SparkMeeting?.locked())return false;
+  if(globalThis.SparkMeeting?.joinedHere?.()||globalThis.SparkMeeting?.locked())return false;
   return Boolean(miDetailWindow&&miFollowAvailable&&miFollowToggle.checked);
 }
 function updateMiFollow(){
@@ -3326,12 +3328,14 @@ function updateMiFollow(){
     miFollowAvailable?'已连接 · 版本请在浏览器查看':'未检测到连接';
   status.classList.toggle('connected',miFollowAvailable);
   miFollowControl.hidden=!miDetailWindow;
-  miFollowToggle.disabled=!miFollowAvailable;
+  const joined=globalThis.SparkMeeting?.joinedHere?.();
+  miFollowToggle.disabled=joined||!miFollowAvailable;
   miFollowInstall.hidden=miFollowAvailable;
-  miFollowStatus.textContent=miFollowAvailable?
+  miFollowStatus.textContent=joined?'会议中 · 暂停个人跟随':miFollowAvailable?
     (miFollowToggle.checked?'等待切换到 Talk 帖子':'已暂停跟随'):'安装或更新扩展后刷新工作台';
   if(miFollowAvailable)talkFollowMessage('subscribe',{enabled:miFollowingTalk()});
   if(!miFollowingTalk())miFollowTopic=null;
+  globalThis.SparkReviewFocus?.schedule();
   renderMiFloorLinks();
 }
 miFollowToggle.onchange=()=>{updateMiFollow();followReviewDraft()};
@@ -3348,10 +3352,15 @@ window.addEventListener('message',event=>{
   const {type,topic,request}=event.data;
   if(type==='available'||type==='unavailable'){
     miFollowAvailable=type==='available';
+    miWindowScoped=miFollowAvailable&&event.data.windowScoped===true;
     if(!miFollowAvailable)miPanelVersion='';
     else if(event.data.kind==='review-panel' && typeof event.data.version==='string' &&
         /^\d{1,5}(?:\.\d{1,5}){1,3}$/.test(event.data.version))miPanelVersion=event.data.version;
     updateMiFollow();followReviewDraft();return;
+  }
+  if(type==='subscribed'&&event.data.enabled===true&&miFollowingTalk()){
+    if(!miFollowTopic)miFollowStatus.textContent='已连接 · 等待切换到 Talk 帖子';
+    return;
   }
   if(type==='failed'&&request==='open-topic'){
     setMiDetailWindowStatus('原帖定位失败，请重试或在新标签页打开楼层链接。');return;
@@ -3362,8 +3371,10 @@ window.addEventListener('message',event=>{
     miFollowStatus.textContent='连接中断，切回工作台重连，或在工作台标签页再次点击扩展';return;
   }
   if(type!=='active-topic'||!miFollowingTalk())return;
-  miFollowTopic=topic&&typeof topic.topicId==='string'&&/^\d{1,15}$/.test(topic.topicId)&&
-    typeof topic.floor==='string'&&/^[1-9]\d{0,14}$/.test(topic.floor)?topic:null;
+  if(topic!=null&&(!topic||typeof topic.topicId!=='string'||!/^[1-9]\d{0,14}$/.test(topic.topicId)||
+      typeof topic.floor!=='string'||!/^[1-9]\d{0,14}$/.test(topic.floor)))return;
+  miFollowTopic=topic||null;
+  globalThis.SparkReviewFocus?.schedule();
   applyMiFollowTopic();
   if(!miFollowTopic)followReviewDraft();
 });
@@ -3569,6 +3580,7 @@ async function openMiDetailWindow(){
     const scrollTop=miDetailPanel.scrollTop;
     miDetailWindow=child;
     child.addEventListener('pagehide',()=>restoreMiDetailWindow(child),{once:true});
+    child.addEventListener('focus',()=>globalThis.SparkReviewFocus?.reconnect());
     childDocument.body.append(miDetailPanel);
     miDetailPanel.scrollTop=scrollTop;
     miDetailDetached.hidden=false;
@@ -4275,7 +4287,8 @@ function renderMeetingOpinions(pane,topicId,week){
         (type==='merge'?'确认归并':type==='propose'?'添加事项':'提交本项意见')+'</button></div>');
       form.querySelector('.live-cancel').onclick=()=>dialog.close();
       dialog.oncancel=event=>{if(busy)event.preventDefault()};
-      dialog.onclose=()=>dialog.remove();
+      const restoreFocus=globalThis.SparkReviewFocus?.select(item?.id||'');
+      dialog.onclose=()=>{dialog.remove();restoreFocus?.()};
       form.onsubmit=event=>{
         event.preventDefault();
         const request=payload();
@@ -4355,6 +4368,10 @@ function renderMeetingOpinions(pane,topicId,week){
         globalThis.MinutesTable?.refreshAgreement?.(pane,value.bucket==='in_progress'?agreement:null,topicId);
       }
     }
+    section.dataset.materialVersion=value.materials?.version||'';
+    section.dataset.round=String(value.number);
+    section.dataset.scene=value.execution?.scene||value.bucket||'';
+    globalThis.SparkReviewFocus?.reviewed(section);
     key=JSON.stringify([value.username,week,topicId,value.number]);
     const quick=['pending','in_progress'].includes(value.bucket);
     section.querySelector('h3').textContent=quick?'委员会快速评审':'委员会会前意见';
@@ -4522,6 +4539,7 @@ function showMiDetail(item,label,weekly,taskDetail){
   pane.replaceChildren();
   const preReview=label===MEETING_BUCKET_LABELS.pre_review,topicId=item.post_id||item.topic_id;
   pane.dataset.topic=String(topicId);
+  globalThis.SparkReviewFocus?.attach(String(topicId),miDetailWeek(item));
   pane.dataset.fromReview=String(Boolean(item.fromReview));
   setMiDetailWindowStatus('');
   pane.dataset.quick=String(!item.archived&&!item.fromReview);

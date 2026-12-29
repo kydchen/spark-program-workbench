@@ -1445,7 +1445,8 @@ def _review_panel(session, *, structured=False):
         row["bucket"] = visible.get(topic, {}).get("bucket") or source.stages.get(topic, row["bucket"])
     return dict(member=member, can_vote=_meeting_opinion_can_vote(session), week=week,
                 csrf_token=session["csrf_token"], projects=cards, meeting_topics=topics, build_version=BUILD_VERSION,
-                detail_projects=directory, calendar=calendar, refresh_status=refresh_status(), tasks=tasks)
+                focus_schema="spark.review.focus.v1", detail_projects=directory, calendar=calendar,
+                refresh_status=refresh_status(), tasks=tasks)
 
 
 def _proposal_detail(session, topic, *, structured=False):
@@ -2095,7 +2096,9 @@ def _disabled_integration(path):
 
 
 _FUND_READ_PATHS = ("/api/funds/overview", "/api/funds/alerts")
-_HISTORY_READ_PATHS = ("/api/history/projects", "/api/history/unassigned")
+_REVIEW_FOCUS = "/api/meeting-items/focus"
+_LIFECYCLE = "/api/projects/lifecycle"
+_HISTORY_READ_PATHS = (_LIFECYCLE, "/api/history/projects", "/api/history/unassigned")
 
 
 def _fund_review_payload(raw):
@@ -2453,7 +2456,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with STORE.read_snapshot() as conn:
                 conn.execute("PRAGMA query_only=ON")
-                result = history_query.query(conn, parsed.query, unassigned=parsed.path.endswith("/unassigned"))
+                if parsed.path == _LIFECYCLE:
+                    from . import project_lifecycle
+                    try:
+                        result = project_lifecycle.query(conn, parsed.query)
+                    except project_lifecycle.Unknown:
+                        self.json(404, {"error": "未找到该项目档案"})
+                        return
+                else:
+                    result = history_query.query(conn, parsed.query, unassigned=parsed.path.endswith("/unassigned"))
         except history_query.Conflict as exc:
             self.json(409, {"error": str(exc)})
         except history_query.Invalid as exc:
@@ -3019,6 +3030,33 @@ class Handler(BaseHTTPRequestHandler):
             self.json(200, {"items": _pre_review_decisions(), "current_week": _meeting_week(None),
                             "imports": {}, "archived": True})
             return
+        if path == _REVIEW_FOCUS:
+            from . import review_focus
+            session = self._session()
+            if not session or self._guest_session():
+                self.json(401, {"error": "请先登录工作台"})
+                return
+            try:
+                if not _committee_access(session):
+                    raise PermissionError
+                if parsed.params or parsed.fragment:
+                    raise ValueError
+                with STORE.read_snapshot() as conn:
+                    conn.execute("PRAGMA query_only=ON")
+                    result = review_focus.query(conn, parsed.query, _meeting_opinion_identity(session))
+            except PermissionError:
+                self.json(403, {"error": "仅限委员会成员"})
+            except review_focus.Changed:
+                self.json(409, {"error": "定位依据已变化，请保留输入并重新核对"})
+            except (TypeError, KeyError, IndexError, sqlite3.Error):
+                self.json(503, {"error": "暂时无法核对评审资料"})
+            except LookupError:
+                self.json(404, {"error": "未找到项目"})
+            except ValueError:
+                self.json(400, {"error": "请核对项目、评审期、楼层和事项"})
+            else:
+                self.json(200, result)
+            return
         if path == "/api/meeting-items/opinions":
             session = self._session()
             if not session:
@@ -3137,6 +3175,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path == _REVIEW_FOCUS:
+            self.json(405, {"error": "项目定位仅支持 GET"})
+            return
         if path in _HISTORY_READ_PATHS:
             self.json(405, {"error": "历史资料查询仅支持 GET"})
             return
