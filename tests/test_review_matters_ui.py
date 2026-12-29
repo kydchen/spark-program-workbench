@@ -1,0 +1,244 @@
+"""Offline Chromium. CellCat 11308/23 and Tranfr 10644/30 are public posts.
+Reviewer actions, revisions, timestamps and permissions are simulated here.
+"""
+import unittest
+
+import test_live_meeting_frontend as live
+from spark_web.execution_scenes import SCENES
+
+
+def subject(kind, floor, **extra):
+    labels = dict(progress="日常项目跟进", final="最终交付评审", milestone="阶段交付评审", payment="拨款申请")
+    return dict(id=kind, kind=kind, label=labels[kind], floor=floor, version=kind+"-1",
+                choices=SCENES.get(kind, ["同意拨款", "待补充说明", "暂缓拨款"]), items=[], **extra)
+
+
+class ReviewMattersUI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.addClassCleanup(live.MeetingUI.doClassCleanups)
+        live.MeetingUI.setUpClass()
+
+    def setUp(self):
+        self.ui = ui = live.MeetingUI()
+        self.addCleanup(ui.doCleanups)
+        ui.setUp()
+        self.addCleanup(ui.tearDown)
+        self.p, self.posts = ui.page, []
+        self.dialog = self.p.locator(".mi-matter-dialog")
+        self.data = dict(version="list-1", kinds=dict(final="最终交付评审", milestone="阶段交付评审"),
+                         floors=[20], items=[subject("progress", 20, primary=True)],
+                         hint="请核对申请人最新楼层。")
+        self.p.route("**/api/meeting-items/matters", self.submit)
+
+    def open(self, member="zz_tovarishch", *, payment=False, old_server=False):
+        can_vote = member != live.LIAISON
+        self.data.update(can_propose=can_vote, can_vote=can_vote, can_merge=not can_vote,
+                         can_comment=True, can_discover=can_vote)
+        topic, title, week, floor, excerpt = ("11308", "CellCat", "2026-12-23", 23, "请委员会审阅并确认 M4 结项验收。")
+        if payment:
+            topic, title, week, floor = "10644", "Tranfr", "2026-11-04", 30
+            excerpt = "requesting remaining milestone payment. Thank you."
+            self.data.update(floors=[30], items=[subject("final", 30, primary=True), subject("payment", 30)])
+        self.payload = dict(topic_id=topic, week=week, username=member, number=4, items=[], votes={},
+                            bucket="in_progress", can_vote=can_vote, material="primary-4",
+                            execution=dict(scene=self.data["items"][0]["kind"],
+                                           choices=self.data["items"][0]["choices"]))
+        if not old_server:
+            self.payload["matters"] = self.data
+        self.ui.room["member"] = member
+        self.ui.show(popup=True)
+        self.p.route("**/api/meeting-items/opinions*", lambda route: route.fulfill(json=self.payload))
+        self.p.evaluate("""agenda=>{
+           state.agenda=agenda;renderMeetingItems();
+        }""", dict(week=week, items=dict(in_progress=[dict(post_id=topic, title=title,
+                                                            latest_op_floor=floor, latest_op_content=excerpt)])))
+        self.p.locator("#mi-in_progress .mi-item").click()
+        self.p.locator(".mi-own-opinion:enabled").wait_for()
+
+    def submit(self, route):
+        body = route.request.post_data_json
+        self.posts.append(body)
+        if body["action"] == "discover":
+            self.data.update(floors=[20, 23], version="list-2")
+        elif body["action"] == "propose":
+            self.data["items"].append(subject(body["kind"], body["floor"]))
+        elif body["action"] == "vote":
+            item = next(row for row in self.data["items"] if row["id"] == body["id"])
+            item["items"].append(dict(username=self.payload["username"], note=body["note"],
+                                      decision=body["decision"], updated_at="2026-12-29T11:00:00Z"))
+        elif body["action"] == "merge":
+            self.data["items"][0]["merged_reviews"] = self.data["items"].pop()["items"]
+        route.fulfill(json=self.payload)
+
+    def click(self, name):
+        self.p.get_by_role("button", name=name, exact=True).click()
+
+    def test_discover_then_propose_and_vote_does_not_replace_primary_input(self):
+        self.open()
+        self.p.locator(".mi-own-opinion").fill("主事项未提交留言")
+        self.p.locator(".mi-matters summary").click()
+        self.click("查找申请人新楼层")
+        self.p.get_by_text("已核对申请人楼层", exact=True).wait_for()
+        self.click("补充评审事项")
+        self.dialog.get_by_label("申请人楼层").select_option("23")
+        self.dialog.get_by_label("事项类型").select_option("final")
+        self.click("添加事项")
+        self.click("评审此项")
+        self.dialog.get_by_label("本项表态").select_option("待补充说明")
+        self.dialog.get_by_label("本项留言").fill("请确认 M4 交付")
+        self.click("提交本项意见")
+        self.p.locator(".mi-matter").filter(has_text="请确认 M4 交付").wait_for()
+        self.assertEqual(self.p.locator(".mi-own-opinion").input_value(), "主事项未提交留言")
+        self.assertNotIn("请确认 M4 交付", self.p.locator(".mi-opinion-list").inner_text())
+        base = dict(topic_id="11308", week="2026-12-23")
+        self.assertEqual(self.posts, [
+            dict(**base, action="discover", version="list-1"),
+            dict(**base, action="propose", kind="final", floor=23, version="list-2"),
+            dict(**base, action="vote", id="final", version="final-1", decision="待补充说明", note="请确认 M4 交付")])
+
+    def test_stale_payment_input_survives_conflict_and_cannot_retry(self):
+        self.open("hanssen", payment=True)
+        self.p.route("**/api/meeting-items/matters", lambda r: r.fulfill(status=409, json=dict(error="材料已更新")))
+        self.click("评审此项")
+        self.dialog.get_by_label("本项表态").select_option("暂缓拨款")
+        self.dialog.get_by_label("本项留言").fill("核对尾款凭证")
+        self.click("提交本项意见")
+        self.dialog.get_by_role("alert").filter(has_text="材料已更新").wait_for()
+        self.assertTrue(self.p.evaluate("SparkEdits.hasUnsaved()"))
+        self.assertTrue(self.dialog.locator("[type=submit]").is_disabled())
+        self.assertEqual(self.dialog.get_by_label("本项留言").input_value(), "核对尾款凭证")
+        self.p.once("dialog", lambda dialog: dialog.dismiss())
+        self.click("取消")
+        self.assertTrue(self.dialog.is_visible())
+
+    def test_liaison_previews_dispute_without_transferring_votes(self):
+        primary = subject("final", 23, primary=True, disputed=True)
+        duplicate = subject("milestone", 23, disputed=True, merge_targets=["final"])
+        duplicate["items"].append(dict(username="hanssen", decision="通过评审", note="阶段交付"))
+        self.data.update(items=[primary, subject("payment", 23), duplicate])
+        self.open(live.LIAISON)
+        self.assertEqual(self.p.get_by_text("评审此项", exact=True).count(), 0)
+        self.click("预览归并")
+        self.assertEqual(self.dialog.locator("select option").all_text_contents(), ["请选择", "最终交付评审 · #23"])
+        self.dialog.get_by_label("归入事项").select_option("final")
+        self.assertIn("通过评审", self.dialog.inner_text())
+        self.assertEqual(self.posts, [])
+        self.click("确认归并")
+        self.p.locator(".mi-matter").filter(has_text="归并意见，未转票").wait_for()
+        self.assertEqual(self.posts, [dict(action="merge", topic_id="11308", week="2026-12-23",
+                                           id="milestone", target="final", version="list-1")])
+        self.assertIn("拨款申请", self.p.locator(".mi-matters").inner_text())
+
+    def test_no_submission_under_changed_identity_and_no_mixed_content(self):
+        self.open("yixiu.ckbfans.bit", payment=True)
+        self.click("评审此项")
+        self.dialog.get_by_label("本项留言").fill("核对申请依据")
+        self.p.evaluate("state.session.forum_username='hanssen'")
+        self.click("提交本项意见")
+        self.dialog.get_by_role("alert").filter(has_text="身份已变化").wait_for()
+        self.assertEqual(self.posts, [])
+
+    def test_history_is_separate_and_stale_choice_requires_confirmation(self):
+        changed = dict(username="hanssen", decision="待补充说明", note="提交完整证明", needs_review=True)
+        original = dict(username="hanssen", decision="通过评审", note="前一版 <img src=x>")
+        item = subject("milestone", 23, votes={"待补充说明": 1}, history=[original])
+        item["items"] = [changed, dict(username="zz_tovarishch", decision="待补充说明")]
+        self.data["items"] += [item, subject("final", 23, read_only=True, hint="请核实原材料")]
+        self.open("hanssen")
+        section = self.p.locator(".mi-matter[data-matter=milestone]")
+        self.assertIn("本项有效表态 · 待补充说明 1 票", section.inner_text())
+        self.assertIn("待本人复核，不计票", section.inner_text())
+        section.locator("summary").click()
+        self.assertIn("前一版 <img src=x>", section.inner_text())
+        self.assertEqual(section.locator("img").count(), 0)
+        self.assertEqual(self.p.locator(".mi-matter[data-matter=final] button").count(), 0)
+        self.click("评审此项")
+        self.assertEqual(self.dialog.get_by_label("本项表态").input_value(), "")
+        self.assertEqual(self.dialog.get_by_label("本项留言").input_value(), "提交完整证明")
+        self.assertEqual(self.posts, [])
+
+    def test_detached_comment_stays_on_the_selected_payment_during_talk_navigation(self):
+        self.open(live.LIAISON, payment=True)
+        p = self.p
+        with p.context.expect_page(timeout=5000) as detached:
+            p.locator("#miDetailFloat").click()
+        popup = detached.value
+        self.addCleanup(popup.close)
+        popup.set_default_timeout(3800)
+        popup.get_by_text("对此项留言", exact=True).click()
+        dialog = popup.locator(".mi-matter-dialog")
+        self.assertEqual(dialog.locator("select").count(), 0)
+        dialog.get_by_label("本项留言").fill("请核对 Tranfr 尾款")
+        p.evaluate("""window.postMessage({source:'spark-talk-extension',type:'active-topic',
+            topic:{topicId:'11308',floor:'23'}},location.origin)""")
+        popup.locator("#miFollowStatus").filter(has_text="核对其他评审事项").wait_for()
+        self.assertEqual(popup.locator("#miDetailBody").get_attribute("data-topic"), "10644")
+        dialog.get_by_text("提交本项意见", exact=True).click()
+        dialog.wait_for(state="detached")
+        self.assertEqual(self.posts, [dict(action="vote", topic_id="10644", week="2026-11-04",
+                                           id="payment", version="payment-1", decision="", note="请核对 Tranfr 尾款")])
+        # After the editor closes, following Talk is allowed to resume. Reload
+        # the original topic and verify its saved comment stayed with it.
+        p.evaluate("""window.postMessage({source:'spark-talk-extension',type:'active-topic',
+            topic:{topicId:'10644',floor:'30'}},location.origin)""")
+        popup.locator(".mi-matter").filter(has_text="请核对 Tranfr 尾款").wait_for()
+
+    def test_legacy_payload_keeps_the_original_card(self):
+        self.open(old_server=True)
+        self.assertEqual(self.p.locator(".mi-matters").count(), 0)
+        self.assertEqual(self.p.locator(".mi-opinion-buttons button").all_text_contents(), SCENES["progress"])
+
+    def test_adoption_shows_pending_then_confirmed_without_counting_the_original(self):
+        prior = dict(username="hanssen", decision="通过评审", original_kind="milestone",
+                     needs_review=True, note="阶段评审原话")
+        self.data["items"] = [subject("final", 23, primary=True, merged_reviews=[prior])]
+        self.open("hanssen")
+        self.payload.update(period_reviewers=1, pending_reviewers=["hanssen"], period_reviews=[])
+        self.p.locator(".mi-reload-opinions").click()
+        self.p.locator(".mi-period").filter(has_text="包含你的意见").wait_for()
+        self.assertIn("待你复核", self.p.locator(".mi-matters summary").inner_text())
+        row = self.p.locator(".mi-matter")
+        self.assertIn("待本人复核，不计票", row.inner_text())
+        self.assertTrue(self.p.locator(".mi-tally").is_hidden())
+        prior["needs_review"] = False
+        self.payload.update(items=[dict(username="hanssen", decision="待补充说明", note="重新确认")],
+                            votes={"待补充说明": 1}, pending_reviewers=[])
+        self.p.locator(".mi-reload-opinions").click()
+        row.filter(has_text="已复核，原意见不计入目标票数").wait_for()
+        self.assertIn("0 人待复核", self.p.locator(".mi-period").inner_text())
+        self.assertNotIn("通过评审", self.p.locator(".mi-tally").inner_text())
+        self.assertIn("重新确认", self.p.locator(".mi-opinion-list").inner_text())
+
+    def test_closed_period_is_read_only_and_prior_week_is_distinct(self):
+        history = [dict(username="hanssen", decision="待补充说明", note="上期跟进", origin_week="2026-12-16")]
+        self.data["items"].append(subject("milestone", 20, history=history))
+        self.open()
+        self.payload.update(period_closed=True, can_refresh_topic=True, can_restart=True,
+                            materials={"latest_floor": 23, "basis_floor": 23}, scene_edit={"token": "old"})
+        self.p.locator(".mi-reload-opinions").click()
+        self.p.locator(".mi-period").filter(has_text="已结束，仅供查阅").wait_for()
+        row = self.p.locator(".mi-matter")
+        row.locator("summary").click()
+        self.assertIn("上期意见，不计本期票", row.inner_text())
+        self.assertIn("2026年12月16日", row.inner_text())
+        self.assertTrue(self.p.locator(".mi-own-opinion").evaluate("el=>el.readOnly"))
+        self.assertTrue(self.p.locator(".mi-save-opinion").is_disabled())
+        self.assertEqual(self.p.locator(".mi-matters button,.mi-scene-edit,.mi-period button").count(), 0)
+        self.assertEqual(self.posts, [])
+
+    def test_uncounted_reminders_when_independent_submission_arrives_first(self):
+        final = subject("final", 23, votes={"通过并结项": 1})
+        final["items"] = [dict(username="hanssen", decision="通过并结项", note="结项意见")]
+        self.data["items"].append(final)
+        self.open()
+        self.payload.update(items=[dict(username=name, decision="提醒更新")
+                                   for name in ("zz_tovarishch", "yixiu.ckbfans.bit")],
+                            period_reviewers=3, pending_reviewers=["zz_tovarishch", "yixiu.ckbfans.bit"],
+                            materials=dict(latest_floor=23, basis_floor=20, pending=True), suspended=True)
+        self.p.locator(".mi-reload-opinions").click()
+        self.p.locator(".mi-period").filter(has_text="新材料尚未纳入主评审").wait_for()
+        self.assertIn("3 人发表意见 · 2 人待复核", self.p.locator(".mi-period").inner_text())
+        self.assertEqual(self.p.locator(".mi-opinion-list").inner_text().count("待本人复核，不计票"), 2)
+        self.assertTrue(self.p.locator(".mi-tally").is_hidden())
+        self.assertIn("通过并结项 1 票", self.p.locator(".mi-matter").inner_text())
