@@ -240,3 +240,25 @@ class LifecycleReplay(unittest.TestCase):
             self.assertNotIn("events", self.f.call(C, PATH + bad, code=400))
         self.assertNotIn("events", self.f.call(HOST, PATH + "999999", code=404))
         self.assertEqual(self.read(C)["topic_id"], cell.TOPIC)
+
+    def test_paymod_indexed_gap_is_not_a_lost_update(self):
+        path = os.environ.get("SPARK_PAYMOD_TOPIC")
+        if path:
+            topic = json.loads(Path(path).read_text(encoding="utf-8"))
+        else:
+            ids = [28051, 28389, 28402, 28453, 28454, 28688]
+            rows = [dict(topic_id=11421, post_number=n, id=i, hidden=True)
+                    for n, i in zip((1, 3, 4, 5, 6, 7), ids)]
+            for row, text in [(rows[0], "PayMOD"), (rows[-1], "Week 1 (M1) progress update")]:
+                row.update(username="hardik", hidden=False, cooked=text, created_at="2026-12-24T14:04:00Z")
+            topic = dict(id=11421, highest_post_number=7, posts_count=6, post_stream=dict(posts=rows, stream=ids))
+        entry = dict(id=11421, author="hardik")
+        for attempt in range(2):
+            sample = forum_intake.capture(self.f.store, entry, topic, self.f.when)
+            self.assertEqual((sample["highest"], sample["visible_count"], sample["gaps"]), (7, 6, [[2, 2]]))
+            if attempt:
+                self.assertFalse(sample["added"])
+        view = self.all_members("11421")
+        self.assertEqual(view["forum"]["gaps"], [[2, 2]])
+        self.assertTrue(any(r.get("floor") == 7 and r["post_id"] == 28688 for r in view["events"]))
+        self.assertFalse(any(r.get("floor") == 2 for r in view["events"]))

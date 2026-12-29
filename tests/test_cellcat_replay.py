@@ -204,6 +204,9 @@ class CellCatReplay(unittest.TestCase):
         result = dict(errors=[], new_projects=[], transitions=[])
         independent_scan.scan(self.store, legacy.load_cache(), result, lambda post: True, self.fetch, server.utcnow)
         self.fetch.assert_called_once_with(TOPIC)
+        self.assertFalse(result["errors"])
+        self.assertEqual([(r["topic_id"], r["before"], r["after"]) for r in result["agenda_review"]],
+                         [(TOPIC, 20, 23)])
         with self.store.read_snapshot() as conn:
             observation = forum_intake.read(conn, TOPIC)
             self.assertEqual(observation["posts"]["23"]["post_id"], 28799)
