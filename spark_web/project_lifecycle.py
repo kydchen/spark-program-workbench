@@ -72,8 +72,9 @@ def _posts(conn, topic, warnings):
         if latest["topic_id"] != topic:
             raise ValueError("主题归属异常")
         posts = latest["posts"]
-        if len(posts) != latest["highest"] or set(posts) != {str(n) for n in range(1, len(posts) + 1)}:
-            raise ValueError("材料楼层缺失")
+        forum_intake.validate_snapshot(latest)
+        if latest.get("gaps"):
+            warnings.append("公开索引已核对，存在未公开返回的楼号，未推断其内容或删除原因。")
         observed = latest["observed_at"]
         for n, post in posts.items():
             _check_post(post)
@@ -111,7 +112,10 @@ def _posts(conn, topic, warnings):
             rows.append(_event(topic, "proposal" if n == 1 else "post", n, meta["source"],
                                "提案原帖" if n == 1 else "论坛跟帖", at=post["at"], floor=n,
                                version=post["version"], observed_at=observed, updated_at=post["updated_at"]))
-    return rows, dict(complete=complete, observed_at=observed, restricted=len(blocked)), blocked
+    summary = dict(complete=complete, observed_at=observed, restricted=len(blocked))
+    if latest.get("gaps"):
+        summary.update(gaps=latest["gaps"], highest=latest["highest"], visible_count=latest["visible_count"])
+    return rows, summary, blocked
 
 
 def _evidence(conn, tid, records, audit, events):
@@ -185,6 +189,10 @@ class Catalog:
         self.conn = conn
         self.meetings = legacy.decision_meetings(conn)
         self.active = weekly_minutes.by_week(conn)
+        from .stage_consistency import Checks
+        board = legacy.load_cache() or {}
+        self.checks = Checks(conn, self.meetings, project_tracking._board_posts(board)[1] if board else {},
+                             active=self.active)
         self.projects = {t: (name, stage) for t, name, stage in conn.execute(
             "SELECT topic_id,title,lifecycle FROM projects")}
         source = project_tracking.load() if tracking is None else tracking
@@ -236,8 +244,8 @@ class Catalog:
         warnings = []
         if self.tracking_error:
             warnings.append("项目跟踪资料存在读取异常，请核对来源。")
-        if stage and tracked and stage != tracked:
-            warnings.append("看板阶段与项目跟踪记录不同，需核对。")
+        check = self.checks.check(topic, row)
+        warnings.extend(check["reasons"])
         events, forum, blocked = _posts(self.conn, topic, warnings)
         events.extend(lifecycle_reviews.events(self.conn, topic, meetings=self.meetings, active=self.active))
         stages = {}
@@ -275,7 +283,8 @@ class Catalog:
         events.sort(key=lambda e: (_date(e["at"]) or datetime.min.replace(tzinfo=timezone.utc), e["id"]), reverse=True)
         data = dict(schema="spark.project.lifecycle.v1", topic_id=topic, proposal_url=TALK + topic + "/1",
                     name=history_query._title(mcp_tools.clean(row.get("name") or name)) or "#" + topic,
-                    stage=tracked or stage or "待核实", board_stage=stage, tracked_stage=tracked,
+                    stage=check["effective"] if check["related"] else _stage(check["effective"]) or "待核实",
+                    stage_check=check, board_stage=_stage(check["board"]) or stage, tracked_stage=tracked,
                     forum=forum, history=history, contact=contact, ledger=ledger, events=events,
                     counts=dict(Counter(e["kind"] for e in events)), warnings=warnings)
         data["revision"] = checksum(data)

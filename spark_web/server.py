@@ -826,7 +826,8 @@ def _tracking_view(snapshot, session, board=None, *, connection=None):
     with (STORE.read_snapshot() if connection is None else nullcontext(connection)) as conn:
         return tracking_review.preview(snapshot, legacy.load_cache() if board is None else board,
                                        can_review=session["role"] in {"operator", "administrator"},
-                                       conn=conn, week=_meeting_week(None))
+                                       conn=conn, week=_meeting_week(None),
+                                       include_funds=_committee_access(session) and session.get("auth_method") != "demo")
 
 
 def _display_agreements(conn, cards, week, *, board=None, snapshot=None):
