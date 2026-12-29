@@ -2420,24 +2420,32 @@ def merge_scanned_topic(topic, refreshed, snapshots, observations, history):
     if not old.get("updated_at") or not weekly_roster.current_agenda(
             meeting_agenda.week_start(refreshed["updated_at"]), old):
         return
-    fresh = refreshed["items"]["in_progress"]
-    if not fresh:
-        return
+    bucket = refreshed["applicant_updates"][topic]["bucket"]
+    fresh = refreshed["items"][bucket]
     items = dict(old["items"])
-    rows = list(items.get("in_progress", []))
+    rows = list(items.get(bucket, []))
     for i, row in enumerate(rows):
         if str(row.get("post_id")) == topic:
-            rows[i] = fresh[0]
+            rows[i:i + 1] = fresh
             break
     else:
-        return
-    items["in_progress"] = rows
+        if bucket == "in_progress":
+            return
+        rows.extend(fresh)
+    items[bucket] = rows
     updates = {**old.get("applicant_updates", {}), **refreshed["applicant_updates"]}
     floors = {**old.get("author_floors", {}), **refreshed["author_floors"]}
     _APPLICANT_SNAPSHOT = {**_APPLICANT_SNAPSHOT, **snapshots}
     _EXECUTION_SNAPSHOT = (updates, {**execution_snapshot(old), **observations})
     _TOPIC_SNAPSHOT = (updates, {**topic_snapshot(old), **history})
-    _MEETING_ITEMS = dict(old, items=items, applicant_updates=updates, author_floors=floors)
+    pending = {**old.get("pending_observations", {}), **refreshed.get("pending_observations", {})}
+    recovered = {}
+    if topic in old.get("failed_topics", ()):
+        remaining = [key for key in old["failed_topics"] if key != topic]
+        recovered = dict(failed_topics=remaining, status="partial" if remaining else "ok",
+                         message=f"{len(remaining)} 个项目跟帖未完整获取，请稍后重试。" if remaining else "")
+    _MEETING_ITEMS = dict(old, items=items, applicant_updates=updates, author_floors=floors,
+                          pending_observations=pending, **recovered)
 
 
 def meeting_items_get(*, refresh_if_empty: bool = True) -> dict:

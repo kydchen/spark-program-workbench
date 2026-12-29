@@ -128,9 +128,15 @@ _RECEIPT = re.compile(r"收款地址|钱包地址|已收(?:款|到)|确认收到
                       r"received (?:the |your )?(?:payment|funds?|transfer)|wallet address|ckb1[a-z0-9]{20,}", re.I)
 _COURTESY = re.compile(r"(?:(?:收到|好的|了解|明白)(?:了)?\s*)?(?:非常|十分)?(?:谢谢|感谢)"
                        r"(?:大家|各位委员|各位|委员会|您|你)?(?:的?(?:支持|回复|反馈|帮助|解答)|了)?|"
+                       r"(?:thanks|thank you) i appreciate it|"
                        r"(?:thanks?|thank you|great|got it|noted|ok(?:ay)?|好的|收到|明白|了解)"
                        r"(?: (?:so much|very much|again|all|everyone|team|for (?:the |your )?(?:update|reply|feedback|support|clarification))|"
                        r"了|明白了|知道了)?", re.I)
+# Ignore only Talk's own inline emoji markup, never attachments or ordinary images.
+_TALK_EMOJI = re.compile(
+    r'<img src="https://talk\.nervos\.org/images/emoji/[\w+-]+/[\w+-]+\.png(?:\?v=\d+)?"'
+    r'(?: title=":[\w+-]+:")? class="emoji"(?: alt=":[\w+-]+:")?'
+    r'(?: loading="lazy")?(?: width="\d+" height="\d+")?\s*/?>')
 _ASK_INFO = re.compile(r"补充(?:说明|材料|证据)|请.{0,16}(?:澄清|提供|说明|补件|补交)|"
                        r"\b(?:please|could you|need you to).{0,32}(?:clarify|provide|share|explain|submit)\b", re.I)
 _REMIND = re.compile(r"提醒.{0,20}更新|催更|请.{0,18}(?:更新|汇报进度)|"
@@ -146,6 +152,7 @@ _SCOPE = re.compile(r"同意.{0,12}(?:调整|变更|缩减|新增)|确认.{0,10}
 def is_courtesy(text, post=None):
     """A whole acknowledgement only. Rich material may have been stripped by applicant_text."""
     raw = (post or {}).get("cooked") or (post or {}).get("raw") or ""
+    raw = _TALK_EMOJI.sub("", raw)
     if (re.search(r"<(?:pre|code|img|video|audio|a)\b|upload://|`", raw, re.I)
             or re.search(r"[/`<>\[\]#?？]|https?:|upload:", text, re.I)):
         return False
@@ -245,6 +252,7 @@ def _first_transfer_date(text, posted):
 
 def observe(posts, author, project, *, incomplete=False):
     """Keep compact facts from *all* floors so replies beyond the last five survive."""
+    from . import review_impact
     events = []
     for post in sorted(posts, key=lambda p: p["post_number"]):
         floor = post["post_number"]
@@ -261,6 +269,7 @@ def observe(posts, author, project, *, incomplete=False):
             event["reply_to"] = reply
         if user == author:
             event["digest"] = request_digest(text)
+            event["delivery_digest"] = review_impact.delivery(text)
         if floor != 1 and user == author:
             parts = []
             flags, excerpt = _intent(text, payment_parts=parts)
@@ -275,6 +284,11 @@ def observe(posts, author, project, *, incomplete=False):
             if progress:
                 event["posted_at"] = str(post.get("created_at") or "")
             supplement = event["report_kind"] not in ("reference", "receipt", "promise") and bool(material)
+            # The bare word "report" in a heading is not a proof of delivery.
+            if supplement and event["report_kind"] == "report" and not explicit:
+                event["routine_heading"] = all(
+                    not _EVIDENCE.search(re.sub(r"\bweekly (?:progress )?report\b|每周报告|周报告", "", line, flags=re.I))
+                    and "://" not in line for line in material)
             event.update(flags=flags, intent_version=3, updated=post.get("updated_at") or post.get("created_at") or "",
                          courtesy=not flags and not progress and is_courtesy(text, post=post),
                          summary=excerpt or " ".join(text.split())[:230], supplement=supplement,
@@ -603,7 +617,7 @@ def describe(conn, topic, week, *, meetings=None):
 
 def capture(conn, week, refreshed, *, cards=None, observations=None):
     """Retain quiet projects in the meeting, without reopening finished work."""
-    from . import legacy
+    from . import legacy, review_impact
     if observations is None:
         observations = legacy.execution_snapshot(refreshed)
     if not observations:
@@ -633,6 +647,7 @@ def capture(conn, week, refreshed, *, cards=None, observations=None):
                 cards[topic].update(execution_materials={
                     str(e["floor"]): e["digest"] for e in source["events"]
                     if e.get("applicant") and not e.get("courtesy")},
+                    execution_impact=review_impact.overview(source["events"]),
                     execution_terminal=bool(summary.get("terminal")))
         if source != previous:
             _save(conn, key, source)
