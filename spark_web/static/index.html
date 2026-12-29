@@ -56,7 +56,7 @@
     <button type="button" class="nav-item" data-group="more" data-view="notion" hidden>Notion 同步</button>
     <button type="button" class="nav-item" data-group="more" data-view="audit" hidden>审计记录</button>
   </nav>
-  <div class="top-actions"><span id="connection" class="badge">检查中</span><button id="refresh" class="primary" data-committee-only title="扫描论坛并准备本地任务，不向 Notion 写入">扫描新提案和更新</button><button type="button" id="aiInbox" hidden>AI 待确认</button></div></header><main>
+  <div class="top-actions"><span id="connection" class="badge">检查中</span><button id="refresh" class="primary" data-committee-only title="扫描论坛并更新本地资料">扫描新提案和更新</button><button type="button" id="aiInbox" hidden>AI 待确认</button></div></header><main>
 <section class="view active" id="view-overview">
 <section id="committeeTasks" class="panel" aria-label="委员待办" hidden></section>
 <div class="metrics"><article data-committee-only><span>任务页未完成</span><strong id="mOpen">—</strong></article><article><span>进行中项目</span><strong id="mProgress">—</strong></article><article data-committee-only><span>等待上会</span><strong id="mMeeting">—</strong></article><article data-committee-only><span>Notion 已核验</span><strong id="mVerified">—</strong></article></div>
@@ -76,7 +76,7 @@
   <button id="boardPreReviewOpen" type="button" hidden>查看上会项目</button>
   <span id="boardPreReviewStatus" class="muted" role="status"></span>
 </div><div id="boardGrid" class="cards"></div></section>
-<section class="view" id="view-timeline"><div class="subtabs" data-committee-only><button class="active" data-timeline-tab="posts">帖子时间线</button><button data-timeline-tab="tracking">项目跟踪</button></div><div id="timelinePostsPane"><div class="toolbar timeline-toolbar"><input id="timelineSearch" placeholder="搜索项目或标签"><select id="timelineLimit"><option>50</option><option>100</option><option>200</option></select><button id="toggleRejectedTimeline">展开被拒绝帖子</button><button id="refreshTimelinePosts" data-committee-only class="primary" title="扫描论坛并更新看板和时间线，不执行 Notion 同步">刷新帖子时间线</button><span id="timelineFoldStatus" class="muted"></span></div><section class="panel table-wrap"><table><thead><tr><th>首次发帖</th><th>项目</th><th>作者</th><th>标签</th><th>回复</th></tr></thead><tbody id="timelineRows"></tbody></table></section></div>
+<section class="view" id="view-timeline"><div class="subtabs" data-committee-only><button class="active" data-timeline-tab="posts">帖子时间线</button><button data-timeline-tab="tracking">项目跟踪</button></div><div id="timelinePostsPane"><div class="toolbar timeline-toolbar"><input id="timelineSearch" placeholder="搜索项目或标签"><select id="timelineLimit"><option>50</option><option>100</option><option>200</option></select><button id="toggleRejectedTimeline">展开被拒绝帖子</button><button id="refreshTimelinePosts" data-committee-only class="primary" title="仅扫描论坛并更新看板和时间线">刷新帖子时间线</button><span id="timelineFoldStatus" class="muted"></span></div><section class="panel table-wrap"><table><thead><tr><th>首次发帖</th><th>项目</th><th>作者</th><th>标签</th><th>回复</th></tr></thead><tbody id="timelineRows"></tbody></table></section></div>
 <div id="timelineTrackingPane" hidden>
   <div class="toolbar tracking-actions">
     <button id="previewTracking" class="primary">全量核对（只读）</button>
@@ -103,7 +103,7 @@
       <thead><tr>
         <th>项目 / 申请人</th><th>日期核对</th><th>开工</th><th>计划结项</th><th>实际结项</th>
         <th class="tracking-schedule">更新约定 · 北京时间</th><th>项目分类</th><th>最近动态 / 发帖</th>
-        <th class="tracking-money" title="点击金额查看公告和链上核验结果，或手动核对。Notion 金额仅供比对。待核不等于零。">已批准 / 已发放</th><th>链接</th>
+        <th class="tracking-money" title="点击金额查看公告和链上核验结果，或手动核对。待核不等于零。">已批准 / 已发放</th><th>链接</th>
       </tr></thead>
       <tbody id="trackingRows"></tbody>
     </table>
@@ -404,7 +404,7 @@
   <label>API Key<input id="settingKey" type="password" autocomplete="off" disabled placeholder="留空保留该服务商已有的 Key"></label>
   <button id="saveSettings" class="primary" disabled>保存共用设置</button>
 </div>
-<h2>Nervos Talk 发布</h2><label>用户名<input id="settingTalkUsername" placeholder="你的 Nervos Talk 用户名，如 xingtianchunyan"></label><button id="saveForumSettings" class="primary">保存 Talk 绑定</button><p id="forumSettingsHint" class="muted"></p><h2>运行开关</h2><p class="muted">论坛扫描仅在本地准备作业。写入 Notion 需在同步页逐项核对并确认。</p><label class="inline-check"><input id="settingTeamMode" class="check" type="checkbox"> 团队模式（多用户登录与权限控制，保存后需重启本地服务生效）</label><button id="saveLocalSettings" class="primary">保存开关</button><p id="localSettingsHint" class="muted"></p><h2>本地服务</h2><div id="systemFacts" class="facts"></div><div id="dataExportPanel" hidden><h2>数据导出</h2><button id="exportAllData" type="button">导出全部数据</button><p id="exportAllDataStatus" class="muted" role="status">下载业务数据 ZIP，不含 API Key、账号凭据或登录会话。请妥善保管含委员讨论和附件的压缩包。</p>
+<h2>Nervos Talk 发布</h2><label>用户名<input id="settingTalkUsername" placeholder="你的 Nervos Talk 用户名，如 xingtianchunyan"></label><button id="saveForumSettings" class="primary">保存 Talk 绑定</button><p id="forumSettingsHint" class="muted"></p><h2>运行开关</h2><p class="muted">扫描论坛后，资料保存在工作台。<span data-notion-only>写入 Notion 需在同步页逐项核对并确认。</span></p><label class="inline-check"><input id="settingTeamMode" class="check" type="checkbox"> 团队模式（多用户登录与权限控制，保存后需重启本地服务生效）</label><button id="saveLocalSettings" class="primary">保存开关</button><p id="localSettingsHint" class="muted"></p><h2>本地服务</h2><div id="systemFacts" class="facts"></div><div id="dataExportPanel" hidden><h2>数据导出</h2><button id="exportAllData" type="button">导出全部数据</button><p id="exportAllDataStatus" class="muted" role="status">下载业务数据 ZIP，不含 API Key、账号凭据或登录会话。请妥善保管含委员讨论和附件的压缩包。</p>
 <label><input id="dailyBackup" type="checkbox"> 每日自动备份业务数据</label>
 <p class="muted">服务运行时按北京时间每天一次，保留最近 7 份。默认保存在数据目录的 .runtime/spark-daily-backups，建议用 SPARK_BACKUP_DIR 指定独立磁盘。</p>
 <p id="dailyBackupStatus" class="muted" role="status"></p></div></section></section>
@@ -630,12 +630,12 @@
       <button type="button" id="rebuildTrackingAll">重建全部历史</button>
       <button type="button" id="syncTrackingFunding">更新 Notion 对照</button>
     </div>
-    <p class="muted">从 Notion 读取的金额保存在工作台，仅供核对。导入前请核对来源和项目编号。</p>
+    <p class="muted"><span data-notion-only>从 Notion 读取的金额保存在工作台，仅供核对。</span>导入前请核对来源和项目编号。</p>
     <div class="toolbar tracking-actions">
       <button type="button" id="importTrackingText" commandfor="importTrackingDialog" command="show-modal">粘贴表格导入</button>
       <button type="button" id="importTrackingZip">导入 Notion ZIP</button>
       <input id="trackingZipFile" type="file" accept=".zip,application/zip" hidden>
-      <span class="muted">或将 ZIP 拖入此窗口</span>
+      <span class="muted" data-notion-only>或将 ZIP 拖入此窗口</span>
     </div>
   </form>
 </dialog>
