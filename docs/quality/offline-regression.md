@@ -8,6 +8,8 @@
 4. 完整回归通过后运行 python tools/check_regression.py --detached。它在新的子进程中显式设置 SPARK_NOTION_MODE=off，重跑独立模式、四个身份、审计、备份、MCP、审稿和会议场景。两个旧客户端单元测试仅在假网络中模拟启用后逐请求拒写，另有专门的禁用构造测试。两组测试有重合，不累计。
 5. 用本地 HTTP 测试覆盖四个身份并发、旧页面、投票、个人 AI、草稿冲突及接口样例。交互演练可另用 python Launch-Meeting-Demo.pyw --no-browser。测试账号不代表真实钱包签名。
 
+完整套件通过 `tests/offline_notion_fixtures.py` 在独立进程中回放旧作业与连接器用例，只允许回环网络。旧架构检查另建临时目录，使用假配置并拒绝网络。此兼容路径只用于回归，应用和部署进程均不能通过配置开启同步。
+
 ## 私有备份回放
 
 在本地单独恢复已停止写入、已完成 WAL checkpoint 的备份。只需 spark_workbench.db、spark_task_data.json、project_tracking.json、spark_project_cache.json、spark_pre_review_reference.json。不要把备份加入 Git 或上传给 CI。
