@@ -310,7 +310,7 @@ def _guest_workbench(session: dict) -> dict:
         "timeline": public_posts(legacy.timeline(board)),
         "session": {"username": "访客", "role": "guest", "auth_method": "wallet",
                     "csrf_token": session["csrf_token"]},
-        "config": {"team_mode": True},
+        "config": {"team_mode": True, "notion_enabled": False},
     }
 
 
@@ -1680,6 +1680,8 @@ def fetch_notion(target: str, method: str = "GET", body: bytes | None = None,
 
     POST 时原样转发请求体（loadCachedPageChunkV2 需要）并透传 Content-Type。
     """
+    if not NOTION_ENABLED:
+        raise PermissionError("已停用 Notion 集成")
     upstream = f"{NOTION_UPSTREAM_BASE}/{target}"
     headers = {
         "User-Agent": NOTION_PROXY_UA,
@@ -2035,6 +2037,14 @@ def _legacy_sync(actor, board, result, classified, proposal_post, states, seeded
                 STORE.set_job_status(key, "needs_input", str(exc))
                 result["errors"].append(f"{bucket} {topic_id}: {exc}")
     _sync_scanned_agenda(board, agenda_topics, result)
+
+
+def _reject_retired_endpoint(handler, *, write=False):
+    if TEAM_MODE and not handler._session():
+        handler.json(403 if write else 401, {"error": "请先登录"})
+        return
+    handler.json(409, {"error": "Notion 同步已停用，请在工作台核对项目资料和资金记录。",
+                       "integration_disabled": True})
 
 
 def _disabled_integration(path):
@@ -2498,8 +2508,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if _disabled_integration(path):
-            self.json(409, {"error": "Notion 已停用，历史资金记录尚未迁入，请勿按零值或未入账处理",
-                            "integration_disabled": True})
+            _reject_retired_endpoint(self)
             return
         if path == "/api/ready":
             self.json(503 if _RECOVERY_REQUIRED else 200,
@@ -3065,8 +3074,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json(405, {"error": "资金查询仅支持 GET"})
             return
         if _disabled_integration(path):
-            self.json(409, {"error": "Notion 已停用，历史资金记录尚未迁入，请勿按零值或未入账处理",
-                            "integration_disabled": True})
+            _reject_retired_endpoint(self, write=True)
             return
         if any(path.startswith(prefix) for prefix in NOTION_PROXY_PREFIXES):
             # loadCachedPageChunkV2 等 Notion 前端 XHR：请求体原样转发，不做会话校验
@@ -4431,11 +4439,11 @@ def main() -> None:
     parser.add_argument("--runtime-file", type=Path)
     parser.add_argument("--auto-shutdown", action="store_true")
     args = parser.parse_args()
-    from . import decision_store, fund_ledger
+    from . import decision_store, fund_ledger, history_store
     global _RECOVERY_REQUIRED
     try:
         with STORE.read_snapshot() as conn:
-            fund_ledger.validate(conn)
+            history_store.validate(conn, ledger=fund_ledger.validate(conn))
         decision_store.initialize(STORE)
     except (legacy.DataFileError, OSError, ValueError, KeyError, TypeError, sqlite3.DatabaseError) as exc:
         _RECOVERY_REQUIRED = True
