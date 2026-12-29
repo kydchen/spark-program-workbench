@@ -15,7 +15,9 @@
       ],
       "conversion_basis": "committee_statement",
       "derive_balance_from_conversion": false,
-      "posting_allowed": false
+      "posting_allowed": false,
+      "payment_execution": "external",
+      "payment_authorized": false
     },
     "batch": null,
     "projects": {},
@@ -42,7 +44,9 @@
       ],
       "conversion_basis": "committee_statement",
       "derive_balance_from_conversion": false,
-      "posting_allowed": false
+      "posting_allowed": false,
+      "payment_execution": "external",
+      "payment_authorized": false
     },
     "batch": {
       "differences": 1,
@@ -194,7 +198,9 @@
       ],
       "conversion_basis": "committee_statement",
       "derive_balance_from_conversion": false,
-      "posting_allowed": false
+      "posting_allowed": false,
+      "payment_execution": "external",
+      "payment_authorized": false
     },
     "batch": {
       "differences": 1,
