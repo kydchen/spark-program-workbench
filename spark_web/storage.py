@@ -342,6 +342,13 @@ _SAME_OPINION_WEEK = """COALESCE(CASE WHEN json_valid(d.basis_json)
     THEN json_extract(d.basis_json, '$.committee_opinions.week') END, '') = ?"""
 
 
+def _task_view(task: dict) -> dict:
+    """Keep legacy contact metadata out of detached lists, edits and audit responses."""
+    if not NOTION_ENABLED and task.get("automation_step") == "contacts":
+        return dict(task, link="", type="项目联络")
+    return task
+
+
 class Store:
     def __init__(self, path: Path = DB_PATH):
         self.path = path
@@ -1581,8 +1588,12 @@ class Store:
             raise PermissionError("该任务只能在 Notion 回读验证成功后自动完成")
         allowed = ("title", "type", "project", "deadline", "note", "link", "done")
         changes = {key: value[key] for key in allowed if key in value}
+        if not NOTION_ENABLED and current["automation_step"] == "contacts":
+            # The editor sends the whole form, including the display-only fields.
+            changes.pop("type", None)
+            changes.pop("link", None)
         if not changes:
-            return current
+            return _task_view(current)
         if "done" in changes:
             changes["done"] = int(bool(changes["done"]))
             changes["completed_at"] = utcnow() if changes["done"] else None
@@ -1592,7 +1603,7 @@ class Store:
                                 (*changes.values(), task_id)).rowcount:
                 raise KeyError("任务不存在或已归档")
         self.export_legacy_status()
-        return self.query("SELECT * FROM tasks WHERE id=?", (task_id,))[0]
+        return _task_view(self.query("SELECT * FROM tasks WHERE id=?", (task_id,))[0])
 
     def delete_task(self, task_id: int) -> None:
         rows = self.query("SELECT * FROM active_tasks WHERE id=?", (task_id,))
@@ -1859,13 +1870,10 @@ class Store:
 
     def list_state(self) -> dict:
         with self.read_snapshot() as conn:
-            tasks = [dict(row) for row in conn.execute(
+            tasks = [_task_view(dict(row)) for row in conn.execute(
                 "SELECT * FROM active_tasks ORDER BY done, created_at DESC, id DESC")]
             archived_tasks = task_archive.archived(conn)
         if not NOTION_ENABLED:
-            for task in tasks:
-                if task.get("automation_step") == "contacts":
-                    task.update(link="", type="项目联络")
             return {"tasks": tasks, "archived_tasks": archived_tasks, "jobs": [],
                     "projects": self.query("SELECT * FROM projects ORDER BY updated_at DESC")}
         jobs = self.query("SELECT * FROM sync_jobs ORDER BY updated_at DESC")

@@ -28,15 +28,22 @@ from .forum import (ai_json, extract_completion, extract_new_project, extract_we
                     fetch_topic, normalized_posts)
 from . import forum_refresh, legacy, meeting_agenda, meeting_drafts, committee_agenda, project_tracking, review_basis, review_import, review_publication, wallet_auth, weekly_report
 from . import minutes_authority, personal_ai
-from . import weekly_coverage, committee_contract, committee_minutes_tasks, committee_task_evidence, notion_confirmation
-from .notion import NotionClient, NotionConflict, NotionError, refresh_policy
-from . import notion_preview, business_records, panel_details, agenda_status, tracking_review, committee_tasks
+from . import weekly_coverage, committee_contract, committee_minutes_tasks, committee_task_evidence
+from .integration_policy import NotionConflict, NotionError, refresh_policy
+from . import business_records, panel_details, agenda_status, tracking_review, committee_tasks
 from . import async_scene, execution_context, execution_signals, execution_funds, update_agreements
 from . import agenda_rounds, review_suggestions, live_meeting, weekly_minutes, voice_provider, voice_vocabulary
 from . import execution_decisions, minute_suggestion, minutes_brief, minutes_edit, minutes_view, topic_titles, weekly_roster
 from .storage import PRE_REVIEW_META_PREFIX, PhraseConflict, ReviewConflict, Store, checksum, utcnow, weekly_span
-from .workflows import NotionAutomation, WorkflowInputError, payload_from_json, REQUIRED_NEW_PROJECT, weekly_payload
+from .workflow_input import WorkflowInputError, payload_from_json, REQUIRED_NEW_PROJECT, weekly_payload
 from . import publication_work, review_calendar, review_reconcile, review_window, manual_text, notice_scope
+
+
+# Keep the legacy connector optional, including on machines with no adapter files.
+if NOTION_ENABLED:
+    from . import notion_confirmation, notion_preview
+    from .notion import NotionClient
+    from .workflows import NotionAutomation
 
 
 REQUIRED_WEEKLY = ("topic_id", "project_name", "update_key", "date", "progress")
@@ -2038,6 +2045,9 @@ def _disabled_integration(path):
         or (not path.startswith("/api/") and is_notion_page_path(path)))
 
 
+_FUND_READ_PATHS = ("/api/funds/overview", "/api/funds/alerts")
+
+
 def _fund_review_payload(raw):
     """Reject ambiguous fields before handing an authenticated review to the recorder."""
     def unique(pairs):
@@ -2393,7 +2403,11 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.params or parsed.fragment or (write and parsed.query):
                 self.json(400, {"error": "复核接口参数无效"})
                 return
-            if write:
+            if parsed.path in _FUND_READ_PATHS:
+                from . import fund_query
+                with STORE.read_snapshot() as conn:
+                    result = fund_query.query(conn, parsed.query, alerts=parsed.path.endswith("/alerts"))
+            elif write:
                 if self.headers.get("Content-Type", "").partition(";")[0].strip().lower() != "application/json":
                     self.json(415, {"error": "请使用 application/json"})
                     return
@@ -2573,7 +2587,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.json(200, _tracking_view(project_tracking.load(), session))
             return
-        if path == "/api/funds/reviews":
+        if path == "/api/funds/reviews" or path in _FUND_READ_PATHS:
             return self._serve_fund_reviews(parsed)
         if path == "/api/funds/ledger":
             session = self._session()
@@ -3047,6 +3061,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path in _FUND_READ_PATHS:
+            self.json(405, {"error": "资金查询仅支持 GET"})
+            return
         if _disabled_integration(path):
             self.json(409, {"error": "Notion 已停用，历史资金记录尚未迁入，请勿按零值或未入账处理",
                             "integration_disabled": True})
