@@ -434,10 +434,12 @@ MCP 的 `snapshot_counts` 是整份快照的已结项主题数和项目数。`hi
 ## 第一次使用
 
 1. 安装 Python 3.11 或更新版本。
-2. 在 Notion 的 Developer 页面创建启用了 **Notion API** 的 **Personal Access Token**。不要使用另一个工作区连接 token 或 OAuth Client Secret。
-3. 双击 `spark_launcher.pyw`，选择“本机快速”，勾选“启动前先配置 Notion”，再点“完全重启”并粘贴 token。程序会检查四张目标表，并按需补齐 Topic ID/提案 URL 字段。
+2. 本地独立运行时，在工作台数据目录的 `.env` 中单独设置 `SPARK_NOTION_MODE=off`，保留其他配置。无需 Notion 令牌。详细步骤见[独立运行与回退](docs/quality/standalone.md)。
+3. 双击 `spark_launcher.pyw`，选择“本机快速”，再点“完全重启”。
 4. 在浏览器中打开 `http://127.0.0.1:8765/`。勾选自动打开时，启动器会代为打开。
-5. 点击「扫描新提案和更新」。需要同步时另行进入「Notion 同步」检查具体作业。
+5. 点击「扫描新提案和更新」。论坛采集仍需网络。独立模式不创建外部同步作业。
+
+旧安装保留配置且未指定运行模式时沿用原行为。只有需要兼容旧同步流程时才使用可选的 Notion 设置。该设置可能修改外部表结构，启用前请核对工作区及写入权限。
 
 ### Windows 11 25H2 / Smart App Control
 
