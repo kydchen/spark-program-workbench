@@ -1,6 +1,7 @@
 """Run independent unittest modules with disposable state. Fail on skips."""
 import argparse
 import concurrent.futures
+import json
 from functools import partial
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ DETACHED = (
     "lifecycle_migration", "lifecycle_reviews", "lifecycle_replay", "project_lifecycle", "project_lifecycle_ui",
     "review_focus", "review_focus_ui", "mcp_review_focus",
     "review_deadlines", "review_matters_ui", "talk_follow_ui",
+    "evidence_increment", "review_evidence", "reference_text", "review_references",
     "review_thread", "question_marks", "request_context", "payment_advice",
 )
 
@@ -49,7 +51,31 @@ ARCHIVE_FIXTURES = frozenset({
 })
 
 
-def run(path, *, detached=False, public_sources=None):
+_REPLAY = {"cellcat_replay", "matters_replay", "mcp_review_focus", "review_thread", "review_focus",
+           "lifecycle_replay", "question_marks", "payment_advice", "stage_consistency",
+           "reference_text", "review_references", "review_evidence", "evidence_increment"}
+
+
+def _windows(public_sources, folder):
+    """Pin the material available at each simulated review. Never read later replies as earlier evidence."""
+    from tools import source_archive, source_talk
+    archive = source_archive.Archive(public_sources / "talk", offline=True)
+    env = {}
+    for name, topic, floor in (("CELLCAT", 11308, 23), ("TRANFR", 10644, 30),
+                               ("SAIL", 10562, 34), ("PAYMOD", 11421, 7)):
+        data = source_talk.collect(archive.fetch, topic)
+        posts = [p for p in data["post_stream"]["posts"] if p["post_number"] <= floor]
+        if data["issues"] or not posts or posts[-1]["post_number"] != floor:
+            raise ValueError(f"missing or inconsistent public material for {topic}/{floor}")
+        window = dict(id=topic, highest_post_number=floor, posts_count=len(posts),
+                      post_stream=dict(posts=posts, stream=[p["id"] for p in posts]))
+        path = folder / f"{topic}.json"
+        path.write_text(json.dumps(window, ensure_ascii=False), encoding="utf-8")
+        env[f"SPARK_{name}_TOPIC"] = str(path)
+    return env
+
+
+def run(path, *, detached=False, public_sources=None, windows=None):
     with tempfile.TemporaryDirectory() as temp:
         env = {k: os.environ[k] for k in ("PATH", "LANG", "SYSTEMROOT", "HOME", "USERPROFILE")
                if k in os.environ}
@@ -57,6 +83,10 @@ def run(path, *, detached=False, public_sources=None):
                    PYTHONPATH=os.pathsep.join(map(str, (ROOT, ROOT / "tests"))))
         if path.stem in {"test_source_chain", "test_treasury_attribution", "test_evidence_store"} and public_sources is not None:
             env["SPARK_CHAIN_ARCHIVE"] = str(public_sources.resolve() / "chain")
+        if windows and path.stem.removeprefix("test_") in _REPLAY:
+            env.update(windows)
+        if path.stem == "test_review_evidence" and public_sources is not None:
+            env["SPARK_PUBLIC_ARCHIVE"] = str(public_sources.resolve())
         if detached:
             env["SPARK_NOTION_MODE"] = "off"
         browser = os.getenv("SPARK_TEST_CHROMIUM") or shutil.which("chromium")
@@ -85,7 +115,7 @@ def run(path, *, detached=False, public_sources=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--detached", action="store_true", help="Run the additional Notion-off profile")
-    parser.add_argument("--public-sources", type=Path, help="Add the real offline CKB and Ethereum archive replay")
+    parser.add_argument("--public-sources", type=Path, help="Include frozen Talk and chain captures in offline replays")
     parser.add_argument("--workers", choices=range(1,5), default=4, type=int)
     args = parser.parse_args()
     if args.detached:
@@ -96,8 +126,10 @@ def main():
             raise SystemExit("No tests discovered")
         modules.append(ROOT / "tests/architecture_checks.py")
     total = failures = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for name, count, error in pool.map(partial(run, detached=args.detached, public_sources=args.public_sources), modules):
+    with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+        windows = _windows(args.public_sources.resolve(), Path(tmp)) if args.public_sources else None
+        suite = partial(run, detached=args.detached, public_sources=args.public_sources, windows=windows)
+        for name, count, error in pool.map(suite, modules):
             total += count
             failures += bool(error)
             print("FAIL" if error else "PASS", name, count, flush=True)
@@ -108,4 +140,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
     sys.exit(main())

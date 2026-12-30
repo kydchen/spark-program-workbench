@@ -16,7 +16,7 @@ _TABLES = {
 }
 _REQUIRED = {"projects", "tasks", "audit_events", "agenda_rounds", "meeting_opinions", "review_drafts", "meta"}
 _META = ("execution_snapshot:", "execution_history:", "review_pair:", "review_matters:",
-         "review_thread_basis:", "review_thread_versions:", "panel_posts:", "mcp_thread:",
+         "review_refs:", "review_thread_basis:", "review_thread_versions:", "panel_posts:", "mcp_thread:",
          "forum_intake:", "forum_prior:", "review_fetch_failure:", "committee_event:",
          "committee_continuation:", "pre_review_decision:", "minutes_saved:", "weekly_roster:",
          "decision_head:", "decision_doc:", "decision_revision:", "pending_response:", "panel_agenda:")
