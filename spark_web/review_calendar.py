@@ -297,7 +297,10 @@ def opinion_material(info, topic, week, member, items):
     Another member's ballot must not invalidate this editor.
     """
     own = meeting_agenda.own_opinion(items, member)
-    return material(info) + "." + checksum([topic, week, info.get("number", 1), member, own])
+    parts = [topic, week, info.get("number", 1), member, own]
+    if info.get("question_revision"):
+        parts.append(info["question_revision"])
+    return material(info) + "." + checksum(parts)
 
 
 def _check_opinion_material(conn, topic, week, member, info, submitted):
@@ -306,7 +309,8 @@ def _check_opinion_material(conn, topic, week, member, info, submitted):
         return
     # A page already open during upgrade may have only the old material hash.
     # It must never replace an existing ballot or a carried opinion.
-    if submitted in (None, "", material(info)) and not meeting_agenda.own_opinion(items, member):
+    if (not info.get("question_revision") and submitted in (None, "", material(info))
+            and not meeting_agenda.own_opinion(items, member)):
         return
     if submitted and (not isinstance(submitted, str) or submitted.partition(".")[0] != material(info)):
         raise ReviewConflict("评审材料已更新，请核对后再提交")

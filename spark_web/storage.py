@@ -606,10 +606,16 @@ class Store:
                     info.get("execution_targets", {}).pop(username, None)
                     agenda_rounds.write(conn, topic_id, week, info)
             agenda_rounds.record_basis(conn, topic_id, week, info, username, note_only)
+            stamp = utcnow()
+            if info and decision and not note_only:
+                from . import review_thread
+                target = info.get("execution_targets", {}).get(username)
+                subject = review_thread.primary(info, target, review_scene)
+                review_thread.remember(conn, topic_id, week, username, subject, stamp)
             conn.execute("""INSERT INTO meeting_opinions VALUES(?,?,?,?,?,?)
                           ON CONFLICT(topic_id, week, username) DO UPDATE
                           SET decision=excluded.decision, note=excluded.note, updated_at=excluded.updated_at""",
-                         (topic_id, week, username, decision, note, utcnow()))
+                         (topic_id, week, username, decision, note, stamp))
             review_reconcile.changed_vote(conn,topic_id,week)
             record(conn, topic_id, week, utcnow(), agenda_title)
             # MCP confirmations already record their own grant-scoped event in guard().

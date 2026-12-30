@@ -1343,6 +1343,8 @@ def _meeting_opinion_payload(topic_id: str, week: str, session: dict) -> dict:
                                                    _meeting_opinion_identity(session),
                                                    _can_confirm_week(session), utcnow(),
                                                    voter=_meeting_opinion_can_vote(session))
+            if not _committee_access(session):
+                extra["matters"]["question_corrections"] = []
         suspended = review_materials.suspended(conn, topic_id, week)
         period_closed = review_calendar.closed_for(review_calendar.get(conn, review_calendar.EVENT + week), topic_id)
     items = meeting_agenda.opinion_items(info["items"])
@@ -1419,9 +1421,13 @@ def _review_panel(session, *, structured=False):
             if info["bucket"] == "in_progress":
                 cards[-1]["execution"] = (execution_context.describe(conn, topic, target, meetings=meetings)
                                          if target != week else record.get("execution") or card.get("execution") or {})
-                due = review_matters.pending_members(conn, topic, target, info, cards[-1]["execution"])
-                if due and not review_calendar.closed_for(review_calendar.get(conn, review_calendar.EVENT+target), topic):
+                progress = []
+                due = review_matters.pending_members(conn, topic, target, info, cards[-1]["execution"],
+                                                     progress=progress)
+                if due:
                     cards[-1]["matter_pending"] = sorted(due)
+                    if progress:
+                        cards[-1]["matter_progress"] = progress
         _display_agreements(conn, cards, week)
         tasks = committee_tasks.build(conn, cards=cards, opinions=opinions, member=member,
                                       username=session.get("username", member), week=week, now=utcnow(),
@@ -2098,6 +2104,7 @@ def _disabled_integration(path):
 
 _FUND_READ_PATHS = ("/api/funds/overview", "/api/funds/alerts")
 _REVIEW_FOCUS = "/api/meeting-items/focus"
+_REVIEW_THREAD = "/api/meeting-items/thread"
 _LIFECYCLE = "/api/projects/lifecycle"
 _HISTORY_READ_PATHS = (_LIFECYCLE, "/api/history/projects", "/api/history/unassigned")
 
@@ -3031,8 +3038,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json(200, {"items": _pre_review_decisions(), "current_week": _meeting_week(None),
                             "imports": {}, "archived": True})
             return
-        if path == _REVIEW_FOCUS:
-            from . import review_focus
+        if path in (_REVIEW_FOCUS, _REVIEW_THREAD):
+            from . import review_focus, review_thread
             session = self._session()
             if not session or self._guest_session():
                 self.json(401, {"error": "请先登录工作台"})
@@ -3044,11 +3051,13 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError
                 with STORE.read_snapshot() as conn:
                     conn.execute("PRAGMA query_only=ON")
-                    result = review_focus.query(conn, parsed.query, _meeting_opinion_identity(session))
+                    handler = review_thread if path == _REVIEW_THREAD else review_focus
+                    result = handler.query(conn, parsed.query, _meeting_opinion_identity(session))
             except PermissionError:
                 self.json(403, {"error": "仅限委员会成员"})
             except review_focus.Changed:
-                self.json(409, {"error": "定位依据已变化，请保留输入并重新核对"})
+                self.json(409, {"error": "材料已变化，请从首页重读" if path == _REVIEW_THREAD
+                                else "定位依据已变化，请保留输入并重新核对"})
             except (TypeError, KeyError, IndexError, sqlite3.Error):
                 self.json(503, {"error": "暂时无法核对评审资料"})
             except LookupError:
@@ -3176,8 +3185,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        if path == _REVIEW_FOCUS:
-            self.json(405, {"error": "项目定位仅支持 GET"})
+        if path in (_REVIEW_FOCUS, _REVIEW_THREAD):
+            self.json(405, {"error": "整帖查询仅支持 GET" if path == _REVIEW_THREAD else "项目定位仅支持 GET"})
             return
         if path in _HISTORY_READ_PATHS:
             self.json(405, {"error": "历史资料查询仅支持 GET"})
@@ -3263,6 +3272,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.body_json(max_bytes=24000)
                 if not isinstance(data, dict):
                     raise ValueError("请检查事项参数")
+                if data.get("action") in review_matters.review_questions.ACTIONS and not _committee_access(session):
+                    raise PermissionError("仅限委员会成员")
                 topic, week = meeting_agenda.opinion_key(str(data.get("topic_id", "")), str(data.get("week", "")))
                 review_matters.submit(STORE, topic, week, _meeting_opinion_identity(session),
                                       _can_confirm_week(session), data, voter=_meeting_opinion_can_vote(session),

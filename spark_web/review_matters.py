@@ -6,7 +6,7 @@ import json
 import re
 from . import (agenda_rounds, agenda_scan, execution_context, execution_scenes,
                forum_intake, forum_refresh, meeting_agenda, review_calendar as cal,
-               review_materials)
+               review_materials, review_questions, payment_advice)
 from .storage import ReviewConflict, checksum
 
 PREFIX = "review_matters:"
@@ -63,11 +63,16 @@ def freeze(conn, week, event):
         cal.put(conn, name, state)
 
 
-def _handled(key, execution):
+def _request_status(key, execution):
     floor, kind = key.split("/")
     part = {"milestone": "review", "final": "review", "scope": "change", "extension": "change"}.get(kind, kind)
-    return any(str(row.get("floor")) == floor and row.get("matters", {}).get(part) == "handled"
-               for row in execution.get("review_items", ()))
+    for row in execution.get("review_items", ()):
+        if str(row.get("floor")) == floor:
+            return row.get("matters", {}).get(part)
+
+
+def _handled(key, execution):
+    return _request_status(key, execution) == "handled"
 
 
 def _read(conn, week, topic):
@@ -196,9 +201,11 @@ def view(conn, topic, week, info, execution, actor, liaison, now, *, voter):
     writable = _current(conn, week, topic, now, info, execution)
     voter = voter and actor in meeting_agenda.VOTING_MEMBERS
     rows = _issued(state, execution, info)
-    version = checksum([actor, topic, week, info["token"], floors, state, list(rows)])
     dirty = review_materials.status(conn, topic, week)
     failed = bool(dirty["pending"] and not dirty["complete"])
+    corrections = (review_questions.controls(conn, topic, week, execution, state["subjects"], floors)
+                   if writable and (voter or liaison) and not dirty["pending"] else [])
+    version = checksum([actor, topic, week, info["token"], floors, state, list(rows), corrections])
     for key, row in rows.items():
         saved = state["subjects"].get(key, {})
         if saved.get("merged_into"):
@@ -241,11 +248,15 @@ def view(conn, topic, week, info, execution, actor, liaison, now, *, voter):
         row["version"] = checksum([actor, topic, week, key, primary, digest, own, linked, merged])
         votes = {}
         if not primary:
-            for r in opinions:
-                if r["decision"] and not r["needs_review"] and r["username"] in meeting_agenda.VOTING_MEMBERS:
-                    votes[r["decision"]] = votes.get(r["decision"], 0) + 1
+            valid = [r for r in opinions if r["decision"] and not r["needs_review"]
+                     and r["username"] in meeting_agenda.VOTING_MEMBERS]
+            for r in valid:
+                votes[r["decision"]] = votes.get(r["decision"], 0) + 1
+            if row["kind"] == "payment":
+                row.update(payment_advice.summary(valid))
         row["votes"] = votes
     return dict(version=version, items=list(rows.values()), floors=sorted(map(int, floors), reverse=True),
+                question_corrections=corrections,
                 kinds=KINDS, can_vote=writable and voter and not failed,
                 can_comment=writable and (voter or liaison) and not failed,
                 can_discover=writable and voter and week == meeting_agenda.week_start(now),
@@ -262,6 +273,15 @@ def _load(store, conn, topic, week, actor, liaison, data, now):
     projected = view(conn, topic, week, info, execution, actor, liaison, now,
                      voter=actor in meeting_agenda.VOTING_MEMBERS)
     action = data["action"]
+    if action == "propose" and data["kind"] == "question" and any(
+            item.get("floor") == str(data["floor"]) and item.get("resolution") == review_questions.DISMISSED
+            for item in execution.get("review_items", ())):
+        raise ReviewConflict("该楼层的问题已标记为误报，请先撤销误报标记")
+    if action in review_questions.ACTIONS:
+        if (projected["version"] != data["version"] or not any(
+                c["floor"] == data["floor"] and c["action"] == action for c in projected["question_corrections"])):
+            raise ReviewConflict("问题或材料已变化，请刷新后核对")
+        return execution, info
     if not projected[dict(discover="can_discover", propose="can_propose",
                           merge="can_merge", vote="can_comment")[action]]:
         raise ReviewConflict("评审归属、材料或会议状态已变化，请核对后再提交")
@@ -306,14 +326,28 @@ def submit(store, topic, week, actor, liaison, data, *, voter, fetch, clock):
     action = data.get("action")
     fields = dict(discover=set(), propose={"kind", "floor"}, vote={"id", "decision", "note"},
                   merge={"id", "target"})
+    fields.update({name: {"floor"} for name in review_questions.ACTIONS})
+    if payment_advice.FIELDS.intersection(data):
+        fields["vote"].update(payment_advice.FIELDS)
     if (not isinstance(action, str) or action not in fields
             or set(data) != {"topic_id", "week", "action", "version"} | fields[action]
             or any(not isinstance(v, str) for k, v in data.items() if k != "floor")):
         raise ValueError("请核对事项、楼层和版本")
     voter = voter and actor in meeting_agenda.VOTING_MEMBERS
+    if action in review_questions.ACTIONS:
+        if not (voter or liaison):
+            raise PermissionError("请使用委员会评审身份")
+        if type(data["floor"]) is not int or data["floor"] <= 1:
+            raise ValueError("请指定申请人问题所在楼层")
+        with store.transaction() as conn:
+            now = clock()
+            execution, info = _load(store, conn, topic, week, actor, liaison, data, now)
+            review_questions.correct(store, conn, topic, week, actor, now, data, execution, info)
+        return
     if ((action in ("discover", "propose") and not voter)
             or (action == "merge" and not liaison)
-            or (action == "vote" and not (voter or liaison and not data["decision"]))):
+            or (action == "vote" and not voter and (
+                not liaison or data["decision"] or "suggested_amount" in data))):
         raise PermissionError("请使用本人有权限的评审身份")
     if action == "discover":
         return _discover(store, topic, week, actor, data, fetch, clock)
@@ -354,8 +388,12 @@ def submit(store, topic, week, actor, liaison, data, *, voter, fetch, clock):
             if (len(data["note"]) > meeting_agenda.OPINION_LIMIT or not (decision or note)
                     or (decision and decision not in row["choices"])):
                 raise ValueError("请核对本事项的意见和表态")
-            saved["revisions"].append(dict(username=actor, decision=decision, note=note,
+            amounts = payment_advice.fields(data, row, actor)
+            saved["revisions"].append(dict(username=actor, decision=decision, note=note, **amounts,
                                            updated_at=now, digest=digest, version=data["version"]))
+            if decision:
+                from . import review_thread
+                review_thread.remember(conn, topic, week, actor, key, now)
         cal.put(conn, _key(week, topic), state)
         store.audit_in(conn, actor, "review_matter_" + action, topic,
                        dict(week=week, subject=key, target=data.get("target", "")))
@@ -375,22 +413,31 @@ def include_period(period, items, matters):
     period.update(period_reviewers=len(participants), pending_reviewers=sorted(pending))
 
 
-def pending_members(conn, topic, week, info, execution):
+def pending_members(conn, topic, week, info, execution, *, progress=None):
     """Group open subjects into one existing project task per member."""
     pending = set()
+    if (execution.get("terminal") or info.get("closed") or info.get("prior_publication")
+            or cal.closed_for(cal.get(conn, cal.EVENT + week), topic)):
+        return pending
     if review_materials.suspended(conn, topic, week):
         pending.update(meeting_agenda.VOTING_MEMBERS)
     state = _read(conn, week, topic)
-    if not state["subjects"]:
+    # The first voter must see a detected request before any subject is saved.
+    # A question is for follow-up. It does not require three additional votes.
+    if not state["subjects"] and not execution.get("review_items"):
         return pending
     floors = _evidence(conn, topic, info)
     for key, row in _issued(state, execution, info).items():
-        if _handled(key, execution):
+        if row.get("primary") or row["kind"] == "question":
             continue
-        if row.get("primary"):
+        if _request_status(key, execution) in ("handled", "waiting"):
             continue
         digest = _digest(conn, topic, week, row, floors)
         saved = state["subjects"].get(key, {})
         voted = {r["username"] for r in _reviewers(saved, digest) if r["decision"] and not r["needs_review"]}
-        pending.update(meeting_agenda.VOTING_MEMBERS - voted)
+        missing = meeting_agenda.VOTING_MEMBERS - voted
+        pending.update(missing)
+        if progress is not None and missing:
+            total = len(meeting_agenda.VOTING_MEMBERS)
+            progress.append(f"#{row['floor']} {row['label']} {total-len(missing)}/{total}")
     return pending

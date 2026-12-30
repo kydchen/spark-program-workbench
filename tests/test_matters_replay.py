@@ -293,6 +293,64 @@ class MatterReplay(unittest.TestCase):
             self.assertFalse(view["majority"])
         self.no_formal_decision()
 
+    def test_delivery_first_keeps_zero_vote_payment_on_each_homepage(self):
+        self.load_tranfr()
+
+        def tasks(who):
+            groups = self.f.call(who, "/api/committee-tasks?contract=v1")["tasks"]
+            rows = [(group, r) for group in ("vote", "waiting", "followup") for r in groups[group]
+                    if r.get("topic_id") == TRANFR and r.get("kind") == "vote"]
+            self.assertLessEqual(len(rows), 1)
+            return rows[0] if rows else (None, {})
+
+        for who in (A, B, C):
+            state = self.view(who)
+            self.f.call(who, cell.OPINIONS, dict(topic_id=TRANFR, week=cell.WEEK, number=state["number"],
+                material=state["material"], review_scene=state["execution"]["scene"],
+                decision="通过评审", note="模拟只验收交付"))
+            self.assertEqual(tasks(who)[0], "vote")
+        self.assertEqual(self.view(A)["votes"], {"通过评审": 3})
+        self.assertEqual(subject(self.view(C), "payment", 30)["votes"], {})
+        self.ballot(A, subject(self.view(A), "payment", 30), "", "留言不算表态")
+        for n, who in enumerate((A, B, C)):
+            for member in (A, B, C)[n:]:
+                group, row = tasks(member)
+                self.assertEqual(group, "vote")
+                self.assertIn(f"拨款申请 {n}/3", row["next"])
+            self.assertCountEqual(tasks(HOST)[1]["missing"], (A, B, C)[n:])
+            self.ballot(who, subject(self.view(who), "payment", 30), "同意拨款", "独立意见")
+            if n < 2:
+                self.assertEqual(tasks(who)[0], "waiting")
+        for who in (A, B, C):
+            self.assertIsNone(tasks(who)[0])
+        self.assertEqual(tasks(HOST)[1].get("missing", []), [])
+        self.assertEqual(subject(self.view(A), "payment", 30)["votes"], {"同意拨款": 3})
+        self.assertFalse(self.f.store.review_drafts())
+        self.assertFalse(self.f.store.query("SELECT * FROM sync_jobs"))
+
+    def test_only_open_ballots_count_even_on_the_same_floor(self):
+        from spark_web import review_matters as matters, review_calendar
+        self.load_tranfr()
+        self.ballot(A, subject(self.view(A), "payment", 30), "同意拨款", "模拟")
+        with self.f.store.transaction() as conn:
+            info = self.f.store.agenda_context(TRANFR, cell.WEEK, connection=conn)
+            payment = dict(floor="30", scene="milestone", status="open",
+                           matters=dict(review="handled", payment="open"))
+            execution = dict(scene="milestone", request_floor="30", review_items=[
+                payment, dict(floor="22", status="open", matters=dict(question="open")),
+                dict(floor="10", status="reference")])
+
+            def due():
+                return matters.pending_members(conn, TRANFR, cell.WEEK, info, execution)
+
+            self.assertEqual(due(), {B, C})
+            for status in ("waiting", "handled"):
+                payment["matters"]["payment"] = status
+                self.assertEqual(due(), set())
+            payment["matters"]["payment"] = "open"
+            review_calendar.put(conn, review_calendar.EVENT + cell.WEEK, dict(status="finished"))
+            self.assertEqual(due(), set())
+
     def test_amount_only_edit_reopens_payment_without_invalidating_delivery(self):
         # Synthetic edit of the public payment sentence. Neither test amount
         # is represented as an actual claim, a grant or a blockchain payment.

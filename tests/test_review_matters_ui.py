@@ -31,7 +31,7 @@ class ReviewMattersUI(unittest.TestCase):
                          hint="请核对申请人最新楼层。")
         self.p.route("**/api/meeting-items/matters", self.submit)
 
-    def open(self, member="zz_tovarishch", *, payment=False, old_server=False):
+    def open(self, member="zz_tovarishch", *, payment=False, old_server=False, advice=None):
         can_vote = member != live.LIAISON
         self.data.update(can_propose=can_vote, can_vote=can_vote, can_merge=not can_vote,
                          can_comment=True, can_discover=can_vote)
@@ -40,6 +40,8 @@ class ReviewMattersUI(unittest.TestCase):
             topic, title, week, floor = "10644", "Tranfr", "2026-11-04", 30
             excerpt = "requesting remaining milestone payment. Thank you."
             self.data.update(floors=[30], items=[subject("final", 30, primary=True), subject("payment", 30)])
+            if advice is not None:
+                self.data["items"][1].update(suggestion_scales={"CKB": 8, "USD": 2}, **advice)
         self.payload = dict(topic_id=topic, week=week, username=member, number=4, items=[], votes={},
                             bucket="in_progress", can_vote=can_vote, material="primary-4",
                             execution=dict(scene=self.data["items"][0]["kind"],
@@ -74,6 +76,22 @@ class ReviewMattersUI(unittest.TestCase):
     def click(self, name):
         self.p.get_by_role("button", name=name, exact=True).click()
 
+    def test_question_correction_requires_confirmation_and_preserves_note(self):
+        self.data["question_corrections"] = [dict(floor=22, dismissed=False, action="dismiss_question")]
+        self.open(payment=True)
+        self.p.locator(".mi-own-opinion").fill("正在核对原文")
+        self.p.once("dialog", lambda dialog: dialog.dismiss())
+        self.click("标记问题误报")
+        self.assertEqual(self.posts, [])
+        self.data["question_corrections"] = [dict(floor=22, dismissed=True, actor="zz_tovarishch",
+                                                 action="restore_question")]
+        self.p.once("dialog", lambda dialog: dialog.accept())
+        self.click("标记问题误报")
+        self.p.get_by_role("button", name="撤销误报标记").wait_for()
+        self.assertEqual(self.posts[0]["action"], "dismiss_question")
+        self.assertEqual(self.posts[0]["floor"], 22)
+        self.assertEqual(self.p.locator(".mi-own-opinion").input_value(), "正在核对原文")
+
     def test_discover_then_propose_and_vote_does_not_replace_primary_input(self):
         self.open()
         self.p.locator(".mi-own-opinion").fill("主事项未提交留言")
@@ -96,6 +114,43 @@ class ReviewMattersUI(unittest.TestCase):
             dict(**base, action="discover", version="list-1"),
             dict(**base, action="propose", kind="final", floor=23, version="list-2"),
             dict(**base, action="vote", id="final", version="final-1", decision="待补充说明", note="请确认 M4 交付")])
+
+    def test_optional_advice_is_attached_only_to_an_approval(self):
+        self.open("hanssen", payment=True, advice={})
+        self.click("评审此项")
+        amount = self.dialog.get_by_label("建议金额（选填）")
+        self.assertTrue(amount.is_hidden())
+        self.dialog.get_by_label("本项表态").select_option("同意拨款")
+        amount.fill("1000.00000001")
+        self.click("提交本项意见")
+        self.assertFalse(self.posts)
+        self.dialog.get_by_label("币种").select_option("CKB")
+        self.click("提交本项意见")
+        self.dialog.wait_for(state="detached")
+        self.assertEqual(self.posts, [dict(action="vote", topic_id="10644", week="2026-11-04", id="payment",
+                                           version="payment-1", decision="同意拨款", note="",
+                                           suggested_amount="1000.00000001", suggested_currency="CKB")])
+
+    def test_advisory_conflicts_and_confirmed_withdrawal(self):
+        previous = dict(username="hanssen", decision="同意拨款", suggested_amount="45", suggested_currency="USD")
+        self.open("hanssen", payment=True, advice=dict(items=[previous], suggestion_conflict=True,
+                                                      history=[dict(previous, suggested_amount="80")]))
+        self.assertIn("金额或币种有分歧", self.p.locator(".mi-matter").inner_text())
+        self.p.locator(".mi-matter summary").click()
+        self.assertIn("建议 80 USD", self.p.locator(".mi-matter").inner_text())
+        self.click("评审此项")
+        amount = self.dialog.get_by_label("建议金额（选填）")
+        self.assertEqual(amount.input_value(), "45")
+        self.assertEqual(self.dialog.get_by_label("币种").input_value(), "USD")
+        self.dialog.get_by_label("本项表态").select_option("暂缓拨款")
+        self.assertTrue(amount.is_hidden())
+        self.p.once("dialog", lambda dialog: dialog.dismiss())
+        self.click("提交本项意见")
+        self.assertFalse(self.posts)
+        self.p.once("dialog", lambda dialog: dialog.accept())
+        self.click("提交本项意见")
+        self.dialog.wait_for(state="detached")
+        self.assertEqual((self.posts[0]["suggested_amount"], self.posts[0]["suggested_currency"]), ("", ""))
 
     def test_stale_payment_input_survives_conflict_and_cannot_retry(self):
         self.open("hanssen", payment=True)
