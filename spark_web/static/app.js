@@ -4212,7 +4212,8 @@ function renderMeetingOpinions(pane,topicId,week){
     const primary=data.items.find(item=>item.primary);
     const writable=!value.closed&&!value.period_closed&&!value.archived&&pane.dataset.quick!=='false'&&!globalThis.SparkMeeting?.locked();
     const primaryInfo=primary?.merged_reviews?.length||primary?.history?.length||primary?.hint;
-    if(!others.length&&!primaryInfo&&
+    const corrections=writable?(data.question_corrections||[]):[];
+    if(!others.length&&!primaryInfo&&!corrections.length&&
         !(writable&&(data.can_propose||data.can_discover)))return;
     const doc=section.ownerDocument,box=doc.createElement('details'),heading=doc.createElement('summary');
     box.className='mi-matters';
@@ -4226,6 +4227,7 @@ function renderMeetingOpinions(pane,topicId,week){
     box.append(heading);
     anchor.after(box);
     const label=item=>item.label+(item.floor?' · #'+item.floor:'');
+    const suggestion=r=>r.suggested_amount?'建议 '+r.suggested_amount+' '+r.suggested_currency:'';
     const action=(parent,text,handler)=>{
       const button=doc.createElement('button');button.type='button';button.textContent=text;
       button.onclick=()=>{if(!busy&&loaded&&context===value&&section.isConnected)handler()};
@@ -4247,12 +4249,14 @@ function renderMeetingOpinions(pane,topicId,week){
         total.textContent='本项有效表态 · '+Object.entries(item.votes).map(([name,n])=>name+' '+n+' 票').join(' · ');
         row.append(total);
       }
+      if(item.suggestion_conflict)row.append('建议金额或币种有分歧，请单独核对。');
+      if(item.suggestion_missing)row.append(item.suggestion_missing+' 人同意但未指定金额，不按全额计算。');
       for(const review of notes){
         const line=doc.createElement('p');line.className='pre-wrap';
         const linked=item.primary||review.original_kind;
         const status=!review.decision?'':review.needs_review?'待本人复核，不计票':
           linked&&review.needs_review===false?'已复核，原意见不计入目标票数':'';
-        line.textContent=[review.username,fmtDate(review.updated_at),review.decision||'仅留言',
+        line.textContent=[review.username,fmtDate(review.updated_at),review.decision||'仅留言',suggestion(review),
           data.kinds?.[review.original_kind],linked?'归并意见，未转票':'',status].filter(Boolean).join(' · ')+
           (review.note?'\n'+review.note:'');
         row.append(line);
@@ -4265,7 +4269,7 @@ function renderMeetingOpinions(pane,topicId,week){
           const line=doc.createElement('p');line.className='pre-wrap';
           line.textContent=[old.origin_week?'上期意见，不计本期票 · '+reviewWeekLabel(old.origin_week):'',
             old.username,fmtDate(old.updated_at),data.kinds?.[old.original_kind],
-            old.decision||'仅留言'].filter(Boolean).join(' · ')+(old.note?'\n'+old.note:'');
+            old.decision||'仅留言',suggestion(old)].filter(Boolean).join(' · ')+(old.note?'\n'+old.note:'');
           history.append(line);
         }
         row.append(history);
@@ -4275,6 +4279,17 @@ function renderMeetingOpinions(pane,topicId,week){
         if(data.can_merge&&item.merge_targets?.length)action(row,'预览归并',()=>edit('merge',item));
       }
       box.append(row);
+    }
+    for(const mark of corrections){
+      const line=doc.createElement('p');
+      line.append(miFloorLink(topicId,mark.floor,'#'+mark.floor),
+        mark.dismissed?' · '+mark.actor+' 已标记为问题误报':' · 自动识别为申请人问题');
+      action(line,mark.dismissed?'撤销误报标记':'标记问题误报',()=>{
+        const label=mark.dismissed?'恢复问题提醒':'取消问题提醒';
+        if(doc.defaultView.confirm('为全体委员'+label+'（第 '+mark.floor+' 楼）？只对当前版本生效，可撤销。'))
+          submit({action:mark.action,floor:mark.floor,version:data.version});
+      });
+      box.append(line);
     }
     if(writable&&data.can_discover)action(box,'查找申请人新楼层',()=>submit({action:'discover',version:data.version}));
     if(writable&&data.can_propose&&data.floors?.length)action(box,'补充评审事项',()=>edit('propose'));
@@ -4317,9 +4332,31 @@ function renderMeetingOpinions(pane,topicId,week){
         const choice=data.can_vote?choose('本项表态',item.choices.map(c=>[c,c]),true):null;
         if(choice&&own?.decision&&!own.needs_review)choice.value=own.decision;
         if(own?.needs_review)form.append('材料已变化，原表态不沿用。请核对原留言后重新选择。');
+        let advice=()=>({});
+        if(choice&&item.kind==='payment'&&item.suggestion_scales){
+          const group=doc.createElement('div'),label=doc.createElement('label'),input=doc.createElement('input');
+          input.inputMode='decimal';input.maxLength=128;input.placeholder='未定可留空';
+          label.append('建议金额（选填）',input);
+          const currency=choose('币种',Object.keys(item.suggestion_scales).map(unit=>[unit,unit]));
+          group.append(label,currency.parentElement,'仅供核对，留空不代表同意全额，不形成批准或付款。');
+          form.append(group);
+          if(own?.suggested_amount&&!own.needs_review){
+            input.value=own.suggested_amount;currency.value=own.suggested_currency;
+          }
+          const sync=()=>{
+            group.hidden=choice.value!=='同意拨款';
+            currency.required=!group.hidden&&Boolean(input.value.trim());
+          };
+          input.oninput=choice.onchange=sync;sync();
+          advice=()=>{
+            const amount=choice.value==='同意拨款'?input.value.trim():'';
+            return amount||own?.suggested_amount?
+              {suggested_amount:amount,suggested_currency:amount?currency.value:''}:{};
+          };
+        }
         const field=doc.createElement('label'),note=doc.createElement('textarea');
         note.maxLength=4000;note.value=own?.note||'';field.append('本项留言',note);form.append(field);
-        payload=()=>({action:type,id:item.id,version:item.version,decision:choice?.value||'',note:note.value});
+        payload=()=>({action:type,id:item.id,version:item.version,decision:choice?.value||'',note:note.value,...advice()});
       }
       form.insertAdjacentHTML('beforeend','<p role="alert"></p><div class="actions">'+
         '<button type="button" class="live-cancel">取消</button><button class="primary" type="submit">'+
@@ -4334,8 +4371,10 @@ function renderMeetingOpinions(pane,topicId,week){
         if(type==='vote'&&!request.decision&&!request.note.trim()){
           form.querySelector('[role=alert]').textContent='请选择表态或填写留言。';return;
         }
-        if(type==='vote'&&!request.decision&&item.items?.some(r=>r.username===value.username&&r.decision&&!r.needs_review)&&
-            !doc.defaultView.confirm('撤回本项原表态，仅保留留言？'))return;
+        if(request.suggested_amount===''){
+          if(!doc.defaultView.confirm(request.decision?'撤回本人原建议金额并提交本次意见？':'撤回原表态和建议金额，仅保留留言？'))return;
+        }else if(type==='vote'&&!request.decision&&item.items?.some(r=>r.username===value.username&&r.decision&&!r.needs_review)&&
+                  !doc.defaultView.confirm('撤回本项原表态，仅保留留言？'))return;
         submit(request,dialog);
       };
       doc.body.append(dialog);dialog.showModal();
@@ -4353,7 +4392,7 @@ function renderMeetingOpinions(pane,topicId,week){
       if(!current())return warn('当前项目或身份已变化，请保留输入后重新打开项目。',true);
       busy=true;controls();
       if(!dialog)setStatus('正在核对申请人楼层…');
-      const fields=dialog?.querySelectorAll('button,textarea,select')||[];
+      const fields=dialog?.querySelectorAll('button,textarea,select,input')||[];
       fields.forEach(field=>field.disabled=true);
       const revision=agreementSlot?.dataset.revision;
       try{
@@ -4364,7 +4403,8 @@ function renderMeetingOpinions(pane,topicId,week){
           warn('提交结果请回原项目核对，未替换当前页面。',true);return;
         }
         dialog?.close();show(result,revision);
-        setStatus({propose:'已补充事项，请单独评审',vote:'本项意见已提交',merge:'已归并，原票未转投',discover:'已核对申请人楼层'}[request.action]);
+        setStatus({propose:'已补充事项，请单独评审',vote:'本项意见已提交',merge:'已归并，原票未转投',discover:'已核对申请人楼层',
+          dismiss_question:'已标记问题误报，可撤销',restore_question:'已恢复问题提醒'}[request.action]);
         refreshRecords('meeting-items');
       }catch(error){
         const stale=error.sessionChanged||[403,409].includes(error.status);
