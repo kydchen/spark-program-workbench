@@ -3272,7 +3272,9 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.body_json(max_bytes=24000)
                 if not isinstance(data, dict):
                     raise ValueError("请检查事项参数")
-                if data.get("action") in review_matters.review_questions.ACTIONS and not _committee_access(session):
+                from . import review_references
+                if (data.get("action") in review_matters.review_questions.ACTIONS
+                        or review_references.FIELDS.intersection(data)) and not _committee_access(session):
                     raise PermissionError("仅限委员会成员")
                 topic, week = meeting_agenda.opinion_key(str(data.get("topic_id", "")), str(data.get("week", "")))
                 review_matters.submit(STORE, topic, week, _meeting_opinion_identity(session),
@@ -3428,7 +3430,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(200,_meeting_opinion_payload(topic_id,week,session))
                 return
             if path == "/api/meeting-items/opinions":
+                from . import review_references
                 data = self.body_json()
+                references = review_references.patch(data, _committee_access(session))
                 topic_id, week = meeting_agenda.opinion_key(str(data.get("topic_id") or ""), str(data.get("week") or ""))
                 decision, note = meeting_agenda.validate_opinion(data.get("decision", ""), data.get("note", ""))
                 if (decision or data.get("budget")) and not _meeting_opinion_can_vote(session):
@@ -3442,6 +3446,9 @@ class Handler(BaseHTTPRequestHandler):
                     if rollover:
                         _sync_agenda(legacy.meeting_items_get(refresh_if_empty=False))
                 def guard_opinion(conn):
+                    if references is not None:
+                        review_references.primary(conn, topic_id, week, username,
+                                                  agenda_rounds.read(conn, topic_id, week), data)
                     if "meeting" in data:
                         if week != review_calendar.live_week(conn, _meeting_week(None)):
                             raise ReviewConflict("会议周次已变化，请刷新后重试")
@@ -3459,7 +3466,8 @@ class Handler(BaseHTTPRequestHandler):
                     topic_id, week, username, decision if "decision" in data else None, note,
                     agenda_title=_agenda_title(topic_id, week), round_number=data.get("number"),
                     guard=guard_opinion, review_scene=data.get("review_scene", ""),
-                    budget=data.get("budget", ""), budget_basis=data.get("budget_basis", ""), audit_vote=True)
+                    budget=data.get("budget", ""), budget_basis=data.get("budget_basis", ""),
+                    audit_vote=True, references=references)
                 self.json(200, _meeting_opinion_payload(topic_id, week, session))
                 return
             if path == "/api/refresh":
