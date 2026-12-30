@@ -38,10 +38,17 @@ def _is_multi(address):
     return chain.decode_address(address)["code_hash"] in MULTISIG
 
 
+def _check_counts(row):
+    for kind in ("display_inputs", "display_outputs"):
+        if kind + "_count" in row:
+            _require(len(row[kind]) == _integer(row[kind + "_count"]), "truncated_cells")
+
+
 def _index(fetch, wallet, limit):
     """The total applies to one stable sequence. Never advance past an omitted page."""
     hashes, issues, candidates = {}, [], defaultdict(list)
     total = None
+    timestamps = {}
     page = 1
     while True:
         url = BASE + f"address_transactions/{wallet}?page={page}&page_size=50"
@@ -61,6 +68,9 @@ def _index(fetch, wallet, limit):
                 tx = _hash(row["transaction_hash"])
                 _require(tx not in hashes, "duplicate_hash")
                 hashes[tx] = _integer(row["block_number"])
+                if "block_timestamp" in row:
+                    timestamps[tx] = _integer(row["block_timestamp"])
+                _check_counts(row)
                 if wallet == TREASURY:
                     inputs = {history._address(i["address_hash"]) for i in row["display_inputs"]}
                     if inputs == {TREASURY}:
@@ -74,7 +84,7 @@ def _index(fetch, wallet, limit):
         except _BAD:
             issues.append(dict(code="invalid_or_missing_page", url=url))
             break
-    return dict(hashes=hashes, total=total, issues=issues, candidates=candidates)
+    return dict(hashes=hashes, timestamps=timestamps, total=total, issues=issues, candidates=candidates)
 
 
 def _cell(item, tx=None):
@@ -107,6 +117,7 @@ def _committed(data, tx, ceiling):
 
 def _transaction(data, tx, ceiling):
     row = _committed(data, tx, ceiling)
+    _check_counts(row)
     inputs = [_cell(i) for i in row["display_inputs"]]
     outputs = [_cell(i, tx) for i in row["display_outputs"]]
     return dict(network="ckb", tx_hash=tx, block=_integer(row["block_number"]),
@@ -204,6 +215,16 @@ def _parse_transactions(ids, data, ceiling, pages, issues):
     rows = {row["tx_hash"]: row for row in audit["transactions"]}
     for tx, row in rows.items():
         row["url"] = BASE + "transactions/" + tx
+        # Never substitute indexing time, local time or a forum date for block time.
+        raw_time = data[tx]["data"]["attributes"].get("block_timestamp")
+        if raw_time is not None:
+            try:
+                millis = _integer(raw_time)
+                _require(1_000_000_000_000 <= millis < 253402272000000, "invalid_timestamp")
+                row["block_timestamp_ms"] = millis
+                row["beijing_date"] = chain.beijing_date(millis // 1000)
+            except _BAD:
+                row["issues"].append("invalid_timestamp")
         for cell in row["inputs"]:
             parent, idx = cell["tx_hash"], cell["index"]
             try:
@@ -289,6 +310,9 @@ def _verify_wallets(pages, rows, accounts, data, issues):
                 any(tx not in rows or rows[tx]["block"] != h or rows[tx]["issues"]
                     for tx, h in page["hashes"].items())):
             errors.append("history_mismatch")
+        if any(rows.get(tx, {}).get("block_timestamp_ms") != ms
+               for tx, ms in page["timestamps"].items()):
+            errors.append("block_time_mismatch")
         if (observation["capacity"], observation["live_cells"], observation["usdi"]) != (capacity, len(cells), token):
             errors.append("balance_mismatch")
         if errors:

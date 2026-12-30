@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # This additional profile verifies the standalone runtime and its compatibility
 # with existing committee workflows. Always run the complete default suite too.
 DETACHED = (
+    "evidence_reviews", "evidence_store", "evidence_links", "evidence_business",
+    "receipt_retry", "treasury_review", "treasury_html", "treasury_attribution",
     "source_archive", "source_chain", "source_compare", "source_facts", "source_talk", "source_payments",
     "independent_continuity", "fund_ledger", "ledger_proof", "ledger_import",
     "fund_delta", "fund_dispositions", "fund_increment", "execution_receipts",
@@ -53,7 +55,7 @@ def run(path, *, detached=False, public_sources=None):
                if k in os.environ}
         env.update(SPARK_DATA_DIR=temp, PYTHONDONTWRITEBYTECODE="1",
                    PYTHONPATH=os.pathsep.join(map(str, (ROOT, ROOT / "tests"))))
-        if path.stem == "test_source_chain" and public_sources is not None:
+        if path.stem in {"test_source_chain", "test_treasury_attribution", "test_evidence_store"} and public_sources is not None:
             env["SPARK_CHAIN_ARCHIVE"] = str(public_sources.resolve() / "chain")
         if detached:
             env["SPARK_NOTION_MODE"] = "off"
