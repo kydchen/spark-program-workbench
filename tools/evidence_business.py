@@ -19,6 +19,7 @@ _META = ("execution_snapshot:", "execution_history:", "review_pair:", "review_ma
          "review_refs:", "review_thread_basis:", "review_thread_versions:", "panel_posts:", "mcp_thread:",
          "forum_intake:", "forum_prior:", "review_fetch_failure:", "committee_event:",
          "committee_continuation:", "pre_review_decision:", "minutes_saved:", "weekly_roster:",
+         "review_question_marks:", "execution_settings:", "record_done:",
          "decision_head:", "decision_doc:", "decision_revision:", "pending_response:", "panel_agenda:")
 _UNKNOWN = "两者无法判断"
 
@@ -53,7 +54,7 @@ def _copy(source, target):
         query = f'SELECT {names} FROM "{name}"'
         args = ()
         if name == "meta":
-            query += " WHERE " + " OR ".join("key GLOB ?" for _ in _META)
+            query += " WHERE key='panel_agenda' OR " + " OR ".join("key GLOB ?" for _ in _META)
             args = tuple(prefix + "*" for prefix in _META)
         target.executemany(f'INSERT INTO "{name}" VALUES ({values})', source.execute(query, args))
         result[name] = primary

@@ -36,6 +36,8 @@ DETACHED = (
     "lifecycle_migration", "lifecycle_reviews", "lifecycle_replay", "project_lifecycle", "project_lifecycle_ui",
     "review_focus", "review_focus_ui", "mcp_review_focus",
     "review_deadlines", "review_matters_ui", "talk_follow_ui",
+    "increment_journal", "increment_sources", "increment_timeline", "increment_wallet",
+    "increment_tasks", "increment_outcomes",
     "evidence_increment", "review_evidence", "reference_text", "review_references",
     "review_thread", "question_marks", "request_context", "payment_advice",
 )
@@ -53,7 +55,8 @@ ARCHIVE_FIXTURES = frozenset({
 
 _REPLAY = {"cellcat_replay", "matters_replay", "mcp_review_focus", "review_thread", "review_focus",
            "lifecycle_replay", "question_marks", "payment_advice", "stage_consistency",
-           "reference_text", "review_references", "review_evidence", "evidence_increment"}
+           "reference_text", "review_references", "review_evidence", "evidence_increment",
+           "increment_sources", "increment_journal", "increment_timeline", "increment_tasks", "increment_outcomes"}
 
 
 def _windows(public_sources, folder):
@@ -81,7 +84,9 @@ def run(path, *, detached=False, public_sources=None, windows=None):
                if k in os.environ}
         env.update(SPARK_DATA_DIR=temp, PYTHONDONTWRITEBYTECODE="1",
                    PYTHONPATH=os.pathsep.join(map(str, (ROOT, ROOT / "tests"))))
-        if path.stem in {"test_source_chain", "test_treasury_attribution", "test_evidence_store"} and public_sources is not None:
+        if public_sources is not None and path.stem in {
+                "test_source_chain", "test_increment_wallet", "test_increment_outcomes",
+                "test_treasury_attribution", "test_evidence_store"}:
             env["SPARK_CHAIN_ARCHIVE"] = str(public_sources.resolve() / "chain")
         if windows and path.stem.removeprefix("test_") in _REPLAY:
             env.update(windows)
