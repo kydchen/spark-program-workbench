@@ -127,7 +127,11 @@ def _decode(raw, post_id, revision, restricted):
 
 def capture(conn, topic, stamp):
     """Append one complete observation. No overwrite on stale or ambiguous input."""
-    key, at, rows, metadata = _snapshot(topic, stamp)
+    _append(conn, *_snapshot(topic, stamp))
+
+
+def _append(conn, key, at, rows, metadata):
+    """Only for an already validated _snapshot, inside this package."""
     manifest = checksum([[n, data["revision"], *metadata[int(n)]] for n, data in rows.items()])
     with _atomic(conn):
         _check(conn)
