@@ -17,13 +17,14 @@ HASH = re.compile("[a-f0-9]{64}")
 def _args(raw):
     if len(raw) > 512:
         raise ValueError
-    pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=8, errors="strict")
+    pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=9, errors="strict")
     args = dict(pairs)
     if (len(args) != len(pairs) or not all(args.values())
-            or set(args) - {"topic_id", "week", "subject", "limit", "after", "snapshot", "floor", "revision"}
+            or set(args) - {"topic_id", "week", "subject", "limit", "after", "snapshot", "floor", "revision", "reference_revision"}
             or "topic_id" not in args or "subject" in args and "week" not in args
             or any(not NUMBER.fullmatch(args[k]) for k in ("topic_id", "limit", "after", "floor") if k in args)
-            or any(not HASH.fullmatch(args[k]) for k in ("revision", "snapshot") if k in args)
+            or any(not HASH.fullmatch(args[k]) for k in ("revision", "snapshot", "reference_revision") if k in args)
+            or "reference_revision" in args and "week" not in args
             or "after" in args and "snapshot" not in args
             or "floor" in args and ("limit" in args or "after" in args)
             or "revision" in args and "floor" not in args or int(args.get("limit", 20)) > 50):
@@ -90,18 +91,21 @@ def _basis(conn, topic, args, member, rows, current):
     subject = args.get("subject", "primary")
     if info.get("bucket") == "in_progress":
         signal = execution_context.describe(conn, topic, week)
-    if subject != "primary":
+    main = subject == "primary"
+    if not main:
         if not signal:
             raise ValueError("本期无在研评审")
         state = review_matters._read(conn, week, topic)
-        if subject not in review_matters._issued(state, signal, info):
+        issued = review_matters._issued(state, signal, info)
+        if subject not in issued:
             raise ValueError("事项与本期材料不符")
+        main = bool(issued[subject].get("primary"))
     elif info:
         subject = primary(info, signal.get("request_floor"), signal.get("scene"))
     status = review_materials.status(conn, topic, week)
     adopted = {k: status[k] for k in ("basis_floor", "latest_floor", "changed_floors", "pending", "version")}
     adopted["available"] = bool(info)
-    personal = dict(subject=subject, available=False)
+    personal = dict(subject=subject, available=False, primary=main)
     basis = calendar.get(conn, _basis_key(topic, week, member, subject))
     if not info or not basis or not current:
         personal["reason"] = "没有可核实的本人同一事项表态依据，不能推断整帖变化"
@@ -213,6 +217,9 @@ def query(conn, raw, member):
         meta["week"] = args["week"]
         meta["adopted"], meta["personal"] = _basis(conn, topic, args, member, rows,
                                                    meta["source"] == "forum_intake" and not meta["stale"])
+        from . import review_evidence, review_references
+        meta["evidence"] = review_evidence.build(conn, topic, args, meta, rows)
+        meta.update(review_references.view(conn, topic, args, member, meta["evidence"], meta["personal"]["primary"]))
     snapshot = checksum([topic, member, meta, {n: p.get("revision") for n, p in rows.items()}])
     if args.get("snapshot", snapshot) != snapshot:
         raise Changed

@@ -129,6 +129,10 @@ def record_basis(conn, topic, week, info, username, note_only):
         info.setdefault("opinion_bases", {})[username] = dict(
             floor=info.get("floor"), version=material(info),
             request_floor=info.get("execution_targets", {}).get(username, ""))
+    elif prior.get("decision") and info.get("bucket") == "in_progress":
+        # A later comment is not a decision about a newly merged matter.
+        basis = info.setdefault("opinion_bases", {}).setdefault(username, {})
+        basis.setdefault("decision_at", prior["updated_at"])
     write(conn, topic, week, info)
 
 
