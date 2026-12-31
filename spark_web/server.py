@@ -1249,7 +1249,7 @@ def _current_agenda(meetings=None, *, connection=None):
         for group in agenda["items"].values():
             for card in group:
                 card["materials"] = review_materials.status(conn, str(card["post_id"]),
-                                                            card.get("review_week") or source.week)
+                                                            card.get("review_week") or source.week, bucket=card.get("bucket"))
         return agenda
 
 
@@ -1323,12 +1323,27 @@ def _switch_async_scene(session, data):
     return _meeting_opinion_payload(topic, week, session)
 
 
+def _can_check_topic(session):
+    return _can_confirm_week(session) or _meeting_opinion_can_vote(session)
+
+
+def _check_source(topic):
+    return fetch_topic(topic, ingest=False)
+
+
 def _meeting_opinion_payload(topic_id: str, week: str, session: dict) -> dict:
     with STORE.read_snapshot() as conn:
         info = STORE.agenda_context(topic_id, week, connection=conn)
-        extra = dict(materials=review_materials.status(conn, topic_id, week),
-                     can_refresh_topic=bool(info.get("bucket") and _can_confirm_week(session)
-                                            and week == _meeting_week(None) and not review_calendar.live_week(conn, "")))
+        stage = info.get("bucket")
+        if not stage:
+            board = (legacy.load_cache() or {}).get("classified") or {}
+            stage = next((k for k, post in legacy.meeting_sources(board) if str(post.get("id")) == topic_id), None)
+        active = (stage in agenda_rounds.BUCKETS and week == _meeting_week(None)
+                  and not review_calendar.live_week(conn, "") and not info["closed"]
+                  and not review_calendar.closed_for(review_calendar.get(conn, review_calendar.EVENT + week), topic_id))
+        extra = dict(materials=review_materials.status(conn, topic_id, week, bucket=stage),
+                     can_check_topic=active and _can_check_topic(session),
+                     can_refresh_topic=active and _can_confirm_week(session))
         if info.get("bucket") == "in_progress":
             execution = execution_context.describe(conn, topic_id, week)
             current = _meeting_week(None)
@@ -3119,13 +3134,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self._session():
                 self.json(401, {"error": "请先登录"})
                 return
-            cached_only = urllib.parse.parse_qs(parsed.query).get("cached") == ["1"]
-            value = legacy.meeting_items_get(refresh_if_empty=False)
-            if not cached_only and not value.get("updated_at"):
-                value = legacy.meeting_items_get(refresh_if_empty=True)
-                if value.get("updated_at") and value.get("status") != "busy":
-                    _sync_agenda(value)
-            self.json(200, value)
+            # A cold GET must not perform a cross-project material adoption.
+            self.json(200, legacy.meeting_items_get(refresh_if_empty=False))
             return
         if path == "/api/forum-weekly":
             if not self._session():
@@ -3405,18 +3415,28 @@ class Handler(BaseHTTPRequestHandler):
                 _sync_agenda(legacy.meeting_items_get(refresh_if_empty=False))
                 self.json(200, {"ok": True})
                 return
-            if path == "/api/meeting-items/refresh-topic":
-                if not _can_confirm_week(session):
+            if path in ("/api/meeting-items/check-topic", "/api/meeting-items/refresh-topic"):
+                check = path.endswith("/check-topic")
+                if check and not _can_check_topic(session):
+                    raise PermissionError("仅委员会成员可检查项目材料")
+                if not check and not _can_confirm_week(session):
                     raise PermissionError("请由联络员更新本项目材料")
                 data = self.body_json(max_bytes=1024)
-                if not isinstance(data, dict) or set(data) != {"topic_id", "week"}:
+                required = {"topic_id", "week"}
+                if not isinstance(data, dict) or set(data) not in (required, required | {"version"}):
                     raise ValueError("请核对项目和评审期")
+                version = data.get("version")
+                if "version" in data and (check or not isinstance(version, str) or not re.fullmatch("[0-9a-f]{64}", version)):
+                    raise ValueError("请核对材料版本")
                 topic, week = meeting_agenda.opinion_key(str(data["topic_id"]), str(data["week"]))
                 if week != _meeting_week(None):
                     raise ReviewConflict("请从当前材料周更新项目")
-                review_materials.refresh(STORE, topic, week, _meeting_opinion_identity(session),
-                                         fetch=fetch_topic, clock=utcnow)
-                self.json(200, _meeting_opinion_payload(topic, week, session))
+                result = review_materials.refresh(STORE, topic, week, _meeting_opinion_identity(session),
+                    fetch=_check_source if check or version else fetch_topic, clock=utcnow, check=check, version=version)
+                value = _meeting_opinion_payload(topic, week, session)
+                if check:
+                    value["topic_check"] = result
+                self.json(200, value)
                 return
             if path == "/api/meeting-items/scene":
                 self.json(200, _switch_async_scene(session, self.body_json(max_bytes=2048)))
@@ -4432,12 +4452,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(200, value)
                 return
             if path == "/api/meeting-items/refresh":
-                def persist_posts(refreshed):
-                    _sync_agenda(refreshed)
-                    with STORE.transaction() as conn:
-                        conn.executemany("INSERT OR REPLACE INTO applicant_floors VALUES(?,?)",
-                            [(key, json.dumps(value)) for key, value in refreshed.get("author_floors", {}).items()])
-                refreshed = legacy.meeting_items_refresh(on_ready=persist_posts)
+                if not _can_check_topic(session):
+                    raise PermissionError("仅委员会成员可检查项目材料")
+                self.body_json()
+                refreshed = review_materials.check_all(STORE, _meeting_week(None), _meeting_opinion_identity(session),
+                                                        fetch=_check_source, clock=utcnow, on_ready=_sync_agenda)
                 self.json(200, refreshed)
                 return
             if path == "/api/meeting-items/summarize":
