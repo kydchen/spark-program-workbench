@@ -70,7 +70,8 @@ def remember_posts(conn, refreshed, *, snapshots=None):
                  if post.get("floor") in (1, floor)}
         if not posts.get(1) or floor not in posts:
             continue
-        value = dict(at=stamp, floor=floor, body=posts[1], update=posts[floor] if floor != 1 else "",
+        observed = refreshed.get("topic_at", {}).get(topic, stamp)
+        value = dict(at=observed, floor=floor, body=posts[1], update=posts[floor] if floor != 1 else "",
                      body_hash=signal.get("body_hash"), latest_hash=signal.get("latest_hash"))
         conn.execute("INSERT OR REPLACE INTO meta VALUES(?,?)",
                      ("panel_posts:" + topic, json.dumps(value, ensure_ascii=False)))

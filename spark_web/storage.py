@@ -594,12 +594,8 @@ class Store:
             from . import review_references
             stamp = utcnow()
             if decision is None:
-                # A note-only patch must not withdraw, re-price or retarget an existing vote.
-                # Read the current member's effective vote under the same lock as the guard.
                 if review_scene or budget or budget_basis:
                     raise ValueError("仅修改留言时请勿同时更改评审事项或金额")
-                decision = next((row["decision"] for row in agenda_rounds.effective(conn, topic_id, week)
-                                 if row["username"] == username), "")
             else:
                 from .execution_context import vote
                 vote(conn, topic_id, week, info, username, decision, review_scene, budget, budget_basis)
@@ -607,7 +603,11 @@ class Store:
                     info["execution_ballots"].pop(username)
                     info.get("execution_targets", {}).pop(username, None)
                     agenda_rounds.write(conn, topic_id, week, info)
-            agenda_rounds.record_basis(conn, topic_id, week, info, username, note_only)
+            prior = agenda_rounds.record_basis(conn, topic_id, week, info, username, note_only) or {}
+            if note_only:
+                decision = prior.get("decision", "")
+            # Keep the current week's physical submission distinct from a carried vote.
+            submitted = "" if prior.get("origin_week") else decision
             opinion = dict(username=username, decision=decision, note=note, updated_at=stamp,
                            **info.get("execution_ballots", {}).get(username, {}))
             review_references.save(conn, topic_id, week, username, info, None, opinion, references)
@@ -619,14 +619,14 @@ class Store:
             conn.execute("""INSERT INTO meeting_opinions VALUES(?,?,?,?,?,?)
                           ON CONFLICT(topic_id, week, username) DO UPDATE
                           SET decision=excluded.decision, note=excluded.note, updated_at=excluded.updated_at""",
-                         (topic_id, week, username, decision, note, stamp))
+                         (topic_id, week, username, submitted, note, stamp))
             review_reconcile.changed_vote(conn,topic_id,week)
             record(conn, topic_id, week, utcnow(), agenda_title)
             # MCP confirmations already record their own grant-scoped event in guard().
             if audit_vote:
                 self.audit_in(conn, username, "meeting_opinion_saved", topic_id, {
-                    "week": week, "number": round_number, "decision": decision,
-                    "counted_as": OPINION_GROUP.get(decision, ""), "note_only": note_only})
+                    "week": week, "number": round_number, "decision": submitted,
+                    "counted_as": OPINION_GROUP.get(submitted, ""), "note_only": note_only})
             return decision
 
     def review_regeneration_guard(self, topic_id: str, template: str, signer_account: str = "",
