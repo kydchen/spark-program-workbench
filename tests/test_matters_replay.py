@@ -8,7 +8,6 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -385,18 +384,10 @@ class MatterReplay(unittest.TestCase):
     def refresh_week(self):
         # Only replace the public transport and the historical clock. The POST
         # must run the normal roster, calendar, evidence and routing logic.
-        stamp = dt.datetime.fromisoformat(self.f.when)
-
-        class Clock(dt.datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return stamp.astimezone(tz).replace(tzinfo=tz)
-
-        clock = SimpleNamespace(datetime=Clock, date=dt.date, timedelta=dt.timedelta, timezone=dt.timezone)
-        with patch.object(legacy, "dt", clock), patch.object(
-                legacy, "fetch_topic_posts", return_value=self.f.topic["post_stream"]["posts"]) as fetch:
-            self.f.call(HOST, "/api/meeting-items/refresh", {})
-            fetch.assert_called_once_with(cell.TOPIC)
+        with patch.object(server, "fetch_topic", return_value=self.f.topic) as fetch:
+            result = self.f.call(HOST, "/api/meeting-items/refresh", {})
+            fetch.assert_called_once_with(cell.TOPIC, ingest=False)
+            self.assertEqual(result["checks"][cell.TOPIC]["outcome"], "updated", result["checks"])
 
     def open_overlap(self):
         with self.f.store.transaction() as conn:
@@ -452,7 +443,12 @@ class MatterReplay(unittest.TestCase):
         # Later edits of the same floor only affect the new period.
         post = self.f.topic["post_stream"]["posts"][-1]
         post["cooked"] += "<p>模拟变更 M4 验收范围，增加新的交付要求。</p>"
+        # Batch refresh now archives the complete source. Different versions
+        # at the same capture instant must conflict, then a later edit can proceed.
         post["updated_at"] = self.f.when
+        self.f.call(C, PATH, dict(action="discover", topic_id=cell.TOPIC, week=NEXT,
+                                  version=self.view(C, NEXT)["matters"]["version"]), 409)
+        self.f.when = (dt.datetime.fromisoformat(self.f.when) + dt.timedelta(seconds=1)).isoformat()
         self.f.call(C, PATH, dict(action="discover", topic_id=cell.TOPIC, week=NEXT,
                                   version=self.view(C, NEXT)["matters"]["version"]))
         self.assertFalse(subject(self.view(A, NEXT), "milestone")["votes"])
