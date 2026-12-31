@@ -3447,6 +3447,12 @@ function miFloorLink(topicId,floor,text){
   link.onclick=handleMiTalkLink;
   return link;
 }
+function appendMaterialCheck(line,topic,check){
+  line.append(check.message||({review:'新材料待联络员核对',updated:'已核对本项目材料',failed:'检查失败'}[check.outcome]||'请重新检查'));
+  for(const floor of check.changed_floors||[]){
+    if(TalkBrief.number(floor))line.append(' ',miFloorLink(topic,floor,'#'+floor));
+  }
+}
 function renderMiFloorLinks(){
   const topicId=miDetailBody.dataset.topic;
   const floors=miKnownFloors.map(floor=>miFloorLink(topicId,floor,'#'+floor));
@@ -3819,7 +3825,30 @@ function renderMeetingItems(){
     }
   }
   renderProgress(seen);
-  $('#miStatus').textContent=lastMeetingItems?.message||(lastMeetingItems?.updated_at?'最后分析：'+fmtDate(lastMeetingItems.updated_at):'');
+  const status=$('#miStatus');
+  status.textContent=lastMeetingItems?.message||(lastMeetingItems?.updated_at?'最后分析：'+fmtDate(lastMeetingItems.updated_at):'');
+  const pending=Object.entries(lastMeetingItems?.checks||{}).filter(([topic,check])=>
+    check.outcome!=='updated'&&TalkBrief.number(topic));
+  if(pending.length){
+    const list=document.createElement('span');
+    if(pending.length>2){
+      const toggle=document.createElement('button');
+      toggle.type='button';toggle.setAttribute('aria-expanded','false');
+      list.hidden=true;toggle.textContent='查看本次检查明细';
+      toggle.onclick=()=>{
+        list.hidden=!list.hidden;
+        toggle.textContent=list.hidden?'查看本次检查明细':'收起检查明细';
+        toggle.setAttribute('aria-expanded',String(!list.hidden));
+      };
+      status.append(' ',toggle);
+    }
+    for(const [topic,check] of pending){
+      const title=miDetailsByTopic.get(topic)?.item.title;
+      list.append(document.createElement('br'),title?title+' #'+topic+' ':'项目 #'+topic+' ');
+      appendMaterialCheck(list,topic,check);
+    }
+    status.append(list);
+  }
   if(miFollowTopic)applyMiFollowTopic();else followReviewDraft();
 }
 async function openExecutionSettings(doc,topic,refresh){
@@ -4593,24 +4622,59 @@ function renderMeetingOpinions(pane,topicId,week){
       line.append('评审依据 '+(m.basis_floor?'#'+m.basis_floor:'待核实'));
       if(m.observed_at)line.append(' · 采集于 '+fmtDate(m.observed_at));
       if(m.reason)line.append(' · '+m.reason);
-      if(value.can_refresh_topic&&!value.period_closed&&!value.closed&&!globalThis.SparkMeeting?.locked()){
-        const refresh=doc.createElement('button');
-        refresh.type='button';refresh.textContent='更新本项目材料';
-        refresh.onclick=async()=>{
-          if(busy||context!==value||!section.isConnected||globalThis.SparkMeeting?.locked())return;
-          if(globalThis.SparkVoice?.busy()||!OpinionDrafts.stored()){
-            setStatus('请先结束语音输入并复制尚未暂存的内容。');return;
-          }
-          if(meetingOpinionEdits.has(key)&&!doc.defaultView.confirm('更新可能开启新一轮。草稿保留在本标签页，更新后请核对材料和表态。继续更新？'))return;
-          busy=true;refresh.disabled=true;controls();setStatus('正在核对 Talk 原帖…');
-          try{
-            const result=await api('/api/meeting-items/refresh-topic',{method:'POST',body:JSON.stringify({topic_id:topicId,week})});
-            if(!section.isConnected||context!==value||result.username!==value.username)return;
-            show(result);setStatus('已核对本项目材料');await refreshRecords('meeting-items');
-          }catch(error){refresh.textContent='重试本项目更新';setStatus(error.message)}
-          finally{busy=false;refresh.disabled=false;controls()}
+      const checked=value.topic_check;
+      const legacy=!Object.hasOwn(value,'can_check_topic')&&value.can_refresh_topic;
+      if((value.can_check_topic||legacy)&&!value.closed&&!value.archived&&!value.period_closed&&
+         pane.dataset.quick!=='false'&&!globalThis.SparkMeeting?.locked()){
+        const current=()=>loaded&&context===value&&section.isConnected&&pane.dataset.topic===String(topicId)&&
+          sameSessionIdentity(session,state.session)&&!globalThis.SparkMeeting?.locked();
+        // Pending materials block submission. A draft that is already safe in
+        // this tab must not also block the check that unlocks the editor.
+        const keepDraft=legacy||value.suspended||value.materials?.pending;
+        const editing=()=>!OpinionDrafts.stored()||globalThis.SparkVoice?.busy()||
+          (meetingOpinionEdits.has(key)?!keepDraft||!stored:editor.value!==saved.note)||
+          section.querySelector('.sv-polish:disabled,.sv-result:not([hidden])')||
+          section.ownerDocument.querySelector('.mi-matter-dialog[open]');
+        const action=(label,adopt)=>{
+          const button=doc.createElement('button');
+          button.type='button';button.textContent=label;
+          button.onclick=async()=>{
+            if(busy)return;
+            if(!current())return setStatus('项目或身份已变化，请重新打开项目。');
+            if(editing())return setStatus('有未提交内容，请先保留输入并核对意见。');
+            if(adopt&&!section.ownerDocument.defaultView.confirm(reviewWeekLabel(week)+' · 项目 #'+topicId+
+                '，确认采用本项目材料？依据变化可能影响其他委员计票，原意见保留，相关表态需本人复核。'+
+                (meetingOpinionEdits.has(key)?'草稿保留在本标签页，更新后请核对材料和表态。':'')))return;
+            if(!current()||editing())return;
+            const revision=agreementSlot?.dataset.revision;
+            busy=true;button.disabled=true;controls();setStatus('正在核对 Talk 原帖…');
+            try{
+              const request={topic_id:topicId,week};
+              if(adopt&&!legacy)request.version=checked.version;
+              const result=await api('/api/meeting-items/'+(adopt?'refresh-topic':'check-topic'),{
+                method:'POST',body:JSON.stringify(request)});
+              if(!current()||editing()||result.username!==value.username||
+                 result.topic_id&&String(result.topic_id)!==String(topicId)||result.week&&result.week!==week){
+                setStatus('请回原项目刷新核对，未替换当前页面。');return;
+              }
+              show(result,revision);
+              setStatus(result.topic_check?'':'已核对本项目材料');
+              if(result.topic_check?.outcome!=='review')await refreshRecords('meeting-items');
+            }catch(error){
+              if(adopt&&!legacy&&[403,409].includes(error.status))button.remove();
+              setStatus(error.message);
+            }finally{busy=false;button.disabled=false;controls()}
+          };
+          line.append(' ',button);
         };
-        line.append(' ',refresh);
+        if(legacy)action('更新本项目材料',true);
+        else action('检查本项目更新',false);
+        if(checked){
+          line.append(' · ');
+          appendMaterialCheck(line,topicId,checked);
+          if(!legacy&&checked.outcome==='review'&&value.can_refresh_topic&&checked.version)
+            action('采用本项目材料',true);
+        }
       }
       box.append(line);
     }
@@ -4752,7 +4816,10 @@ function renderMeetingOpinions(pane,topicId,week){
       });
       box.append(line);
     }
-    if(writable&&data.can_discover)action(box,'查找申请人新楼层',()=>submit({action:'discover',version:data.version}));
+    if(writable&&data.can_discover){
+      action(box,'查找申请人新楼层',()=>submit({action:'discover',version:data.version}));
+      box.append(' 主动登记遗漏申请可能暂停原票计票，并触发委员复核。');
+    }
     if(writable&&data.can_propose&&data.floors?.length)action(box,'补充评审事项',()=>edit('propose'));
 
     return writable&&(data.can_vote||data.can_comment)?restoreMatter:null;
@@ -4960,8 +5027,8 @@ function renderMeetingOpinions(pane,topicId,week){
     previewStatus.textContent='';
     const own=value.items.find(item=>item.username===value.username);
     prior=own;
-    // Patching an inherited ballot creates a current-week row. Never allow a
-    // note to silently satisfy a required re-vote or a live meeting ballot.
+    // Require an explicit choice for a changed basis or a live meeting.
+    // Notes alone preserve the origin of an inherited ballot.
     requiresVote=Boolean(canVote&&own?.decision&&own.origin_week&&(
       own.needs_review||value.warning||value.pending_reviewers?.includes(value.username)||
       globalThis.SparkMeeting?.locked()||globalThis.SparkMeeting?.joinedHere()));
@@ -4997,7 +5064,11 @@ function renderMeetingOpinions(pane,topicId,week){
       pendingMaterials&&!value.period_closed&&!value.closed?
         '主事项材料待核对。可以先写，更新材料后再提交。'+(own?.decision&&value.suspended?'你的原票暂不计入。':'')+
         (globalThis.SparkMeeting?.locked()?'请与主持人确认是否跳过此项，会后更新再评审。':
-          value.can_refresh_topic&&value.materials?'请在上方点「更新本项目材料」。':
+          value.can_check_topic&&value.materials?
+            (value.topic_check?.outcome==='review'?
+              (value.can_refresh_topic?'请核对楼层后点「采用本项目材料」。':'请联络员核对并采用材料，再刷新意见。'):
+              '请在上方点「检查本项目更新」。'):
+          !Object.hasOwn(value,'can_check_topic')&&value.can_refresh_topic&&value.materials?'请在上方点「更新本项目材料」。':
           '可在会议页点「更新已知项目的跟帖」批量更新，或请联络员更新。完成后点「刷新意见」核对。'):
       own?(mustReview?'原票待复核 · ':own.origin_week?'沿用 '+reviewWeekLabel(own.origin_week)+' · ':'已提交 · ')+
         voteLabel(own,'仅留言')+(requiresVote?'。请核对材料后重新表态，补留言不能代替复核。':
@@ -5280,24 +5351,29 @@ function refreshOpenReview(){
   }
 }
 async function refreshMeetingItems(){
-  ++meetingItemsRequest;
+  const request=++meetingItemsRequest,session={...state.session},selection=miDetailSelection;
+  const current=()=>request===meetingItemsRequest&&sameSessionIdentity(session,state.session);
   const button=$('#miRefresh');
   try{
     button.disabled=true;button.textContent='正在分析…';
     $('#miStatus').textContent='正在获取帖子详情，帖子较多时可能需要几分钟…';
     const scan=await api('/api/meeting-items/refresh',{method:'POST',body:'{}'});
+    if(!current())return;
     if(scan.status==='busy'){
       $('#miStatus').textContent=scan.message;
       return toast(scan.message);
     }
     lastMeetingItems=scan;
-    if(scan.message)toast(scan.message,true);
+    if(scan.message)toast(scan.message,scan.status!=='ok');
     await refreshRecords('meeting-items');
-    refreshOpenReview();
-    if(scan.status==='failed')return renderMeetingItems();
+    if(!current())return;
+    if(selection===miDetailSelection)refreshOpenReview();
+    if(scan.status==='failed'||scan.checks&&(!Object.keys(scan.checks).length||
+        Object.values(scan.checks).some(check=>check.outcome!=='updated')))return renderMeetingItems();
     $('#miStatus').textContent='正在生成 AI 总结…';
     try{
       const result=await api('/api/meeting-items/summarize',{method:'POST',body:'{}'});
+      if(!current())return;
       if(result.items){
         lastMeetingItems.items=result.items;lastMeetingItems.updated_at=result.updated_at;
         // Summaries are added after the first projection. Read them back without
