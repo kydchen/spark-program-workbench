@@ -688,20 +688,32 @@ class MeetingUI(unittest.TestCase):
                          own=dict(decision="拒绝", note="原话", origin_week="2026-12-09"))
         save, editor = page.locator(".mi-save-opinion"), page.locator(".mi-own-opinion")
 
-        def submit():
+        def answer(route):
+            patch = route.request.post_data_json
+            row = dict(username="hanssen", decision=patch.get("decision", "拒绝"), note=patch["note"])
+            if "decision" not in patch:
+                row.update(origin_week="2026-12-09")
+            route.fulfill(json=dict(topic_id="45", week=WEEK, username="hanssen", number=2, bucket="pending",
+                                    can_vote=True, material="carried", items=[row], ballot_rules=ballot_rules(),
+                                    votes={"拒绝": 1} if row["decision"] else {}))
+
+        page.route("**/api/meeting-items/opinions", answer)
+
+        def submit(button):
             with page.expect_request("**/api/meeting-items/opinions") as post:
-                save.click()
+                button.click()
             page.locator(".mi-reload-opinions:enabled").wait_for()
             return post.value.post_data_json
 
         editor.fill("补充意见")
-        self.assertEqual(save.inner_text(), "提交留言")
-        self.assertEqual(submit(), dict(topic_id="45", week=WEEK, number=2, material="carried", note="补充意见"))
-        self.assertEqual(save.inner_text(), "确认原表态")
-        self.assertEqual(submit()["decision"], "拒绝")
+        self.assertEqual(save.inner_text(), "保留原票，更新留言")
+        self.assertEqual(submit(save), dict(topic_id="45", week=WEEK, number=2, material="carried", note="补充意见"))
+        self.assertEqual(save.inner_text(), "本周继续「拒绝」")
+        self.assertEqual(submit(save)["decision"], "拒绝")
         page.locator(".mi-opinion-buttons [aria-pressed=true]").click()
-        page.once("dialog", lambda dialog: dialog.accept())
-        self.assertEqual(submit()["decision"], "")
+        save.click()
+        warning = page.locator(".mi-withdraw-dialog")
+        self.assertEqual(submit(warning.get_by_role("button", name="撤票并留言"))["decision"], "")
 
     def test_comment_omits_existing_funding_and_scene(self):
         page = self.page
@@ -789,6 +801,9 @@ class MeetingUI(unittest.TestCase):
         p.locator(".mi-opinion-list", has_text="请补充预算").wait_for()
         self.assertEqual(p.evaluate("meetingOpinionEdits.size"), 0)
         self.assertNotEqual(p.locator(".mi-opinion-status").text_content(), "尚未提交")
+        self.assertTrue(p.locator(".mi-save-opinion").is_disabled())
+        self.assertIn("无新修改", p.locator(".mi-save-opinion").inner_text())
+        p.locator(".mi-own-opinion").fill("请同时核对预算来源")
         self.assertTrue(p.locator(".mi-save-opinion").is_enabled())
 
     def test_late_success_does_not_clear_newer_edits(self):

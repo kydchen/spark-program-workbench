@@ -80,6 +80,9 @@ class ReviewMattersUI(unittest.TestCase):
     def click(self, name):
         self.p.get_by_role("button", name=name, exact=True).click()
 
+    def submit_matter(self):
+        self.dialog.get_by_role("button", name="提交本项意见", exact=True).click()
+
     def material_check(self, member, *, legacy=False):
         import test_cellcat_replay as cell
         floor = cell.source_posts()[-1]["post_number"]
@@ -103,6 +106,7 @@ class ReviewMattersUI(unittest.TestCase):
         self.click("检查本项目更新")
         self.assertFalse(self.posts)
         self.assertEqual(editor.input_value(), "尚未写完")
+        self.p.locator(".mi-opinion-notice", has_text="有未提交内容").wait_for()
         editor.fill("")
         self.click("检查本项目更新")
         period = self.p.locator(".mi-period").filter(has_text=self.change["message"])
@@ -234,7 +238,7 @@ class ReviewMattersUI(unittest.TestCase):
         self.click("评审此项")
         self.dialog.get_by_label("本项表态").select_option("待补充说明")
         self.dialog.get_by_label("本项留言").fill("请确认 M4 交付")
-        self.click("提交本项意见")
+        self.submit_matter()
         self.p.locator(".mi-matter").filter(has_text="请确认 M4 交付").wait_for()
         self.assertEqual(self.p.locator(".mi-own-opinion").input_value(), "主事项未提交留言")
         self.assertNotIn("请确认 M4 交付", self.p.locator(".mi-opinion-list").inner_text())
@@ -250,7 +254,7 @@ class ReviewMattersUI(unittest.TestCase):
         self.open("hanssen", payment=True, advice=dict(items=[previous]))
         self.click("评审此项")
         self.dialog.get_by_label("本项留言").fill("仅补充理由")
-        self.click("提交本项意见")
+        self.submit_matter()
         self.dialog.wait_for(state="detached")
         self.assertEqual(self.posts, [dict(action="vote", topic_id="10644", week="2026-11-04", id="payment",
                                            version="payment-1", note="仅补充理由")])
@@ -260,7 +264,7 @@ class ReviewMattersUI(unittest.TestCase):
         self.open("hanssen", payment=True, advice=dict(items=[previous]))
         self.click("评审此项")
         self.dialog.get_by_label("本项留言").fill("核对凭证")
-        self.click("提交本项意见")
+        self.submit_matter()
         self.dialog.wait_for(state="detached")
         self.assertEqual(self.posts, [dict(action="vote", topic_id="10644", week="2026-11-04", id="payment",
                                            version="payment-1", note="核对凭证")])
@@ -272,10 +276,10 @@ class ReviewMattersUI(unittest.TestCase):
         self.assertTrue(amount.is_hidden())
         self.dialog.get_by_label("本项表态").select_option("同意拨款")
         amount.fill("1000.00000001")
-        self.click("提交本项意见")
+        self.submit_matter()
         self.assertFalse(self.posts)
         self.dialog.get_by_label("币种").select_option("CKB")
-        self.click("提交本项意见")
+        self.submit_matter()
         self.dialog.wait_for(state="detached")
         self.assertEqual(self.posts, [dict(action="vote", topic_id="10644", week="2026-11-04", id="payment",
                                            version="payment-1", decision="同意拨款", note="",
@@ -286,6 +290,7 @@ class ReviewMattersUI(unittest.TestCase):
         self.open("hanssen", payment=True, advice=dict(items=[previous], suggestion_conflict=True,
                                                       history=[dict(previous, suggested_amount="80")]))
         self.assertIn("金额或币种有分歧", self.p.locator(".mi-matter").inner_text())
+        self.assertIn("建议 45 USD", self.p.locator(".mi-matter").inner_text())
         self.p.locator(".mi-matter summary").click()
         self.assertIn("建议 80 USD", self.p.locator(".mi-matter").inner_text())
         self.click("评审此项")
@@ -295,10 +300,10 @@ class ReviewMattersUI(unittest.TestCase):
         self.dialog.get_by_label("本项表态").select_option("暂缓拨款")
         self.assertTrue(amount.is_hidden())
         self.p.once("dialog", lambda dialog: dialog.dismiss())
-        self.click("提交本项意见")
+        self.submit_matter()
         self.assertFalse(self.posts)
         self.p.once("dialog", lambda dialog: dialog.accept())
-        self.click("提交本项意见")
+        self.submit_matter()
         self.dialog.wait_for(state="detached")
         self.assertEqual((self.posts[0]["suggested_amount"], self.posts[0]["suggested_currency"]), ("", ""))
 
@@ -308,13 +313,13 @@ class ReviewMattersUI(unittest.TestCase):
         self.click("评审此项")
         self.dialog.get_by_label("本项表态").select_option("暂缓拨款")
         self.dialog.get_by_label("本项留言").fill("核对尾款凭证")
-        self.click("提交本项意见")
+        self.submit_matter()
         self.dialog.get_by_role("alert").filter(has_text="材料已更新").wait_for()
         self.assertTrue(self.p.evaluate("SparkEdits.hasUnsaved()"))
         self.assertTrue(self.dialog.locator("[type=submit]").is_disabled())
         self.assertEqual(self.dialog.get_by_label("本项留言").input_value(), "核对尾款凭证")
         self.p.once("dialog", lambda dialog: dialog.dismiss())
-        self.click("取消")
+        self.dialog.get_by_role("button", name="丢弃草稿", exact=True).click()
         self.assertTrue(self.dialog.is_visible())
 
     def test_liaison_previews_dispute_without_transferring_votes(self):
@@ -340,7 +345,7 @@ class ReviewMattersUI(unittest.TestCase):
         self.click("评审此项")
         self.dialog.get_by_label("本项留言").fill("核对申请依据")
         self.p.evaluate("state.session.forum_username='hanssen'")
-        self.click("提交本项意见")
+        self.submit_matter()
         self.dialog.get_by_role("alert").filter(has_text="身份已变化").wait_for()
         self.assertEqual(self.posts, [])
 
@@ -442,7 +447,7 @@ class ReviewMattersUI(unittest.TestCase):
                             period_reviewers=3, pending_reviewers=["zz_tovarishch", "yixiu.ckbfans.bit"],
                             materials=dict(latest_floor=23, basis_floor=20, pending=True), suspended=True)
         self.p.locator(".mi-reload-opinions").click()
-        self.p.locator(".mi-period").filter(has_text="新材料尚未纳入主评审").wait_for()
+        self.p.locator(".mi-period").filter(has_text="材料尚未纳入主评审").wait_for()
         self.assertIn("3 人发表意见 · 2 人待复核", self.p.locator(".mi-period").inner_text())
         self.assertEqual(self.p.locator(".mi-opinion-list").inner_text().count("待本人复核，不计票"), 2)
         self.assertTrue(self.p.locator(".mi-tally").is_hidden())
