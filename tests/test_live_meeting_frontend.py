@@ -682,6 +682,49 @@ class MeetingUI(unittest.TestCase):
         page.locator(".mi-tally").wait_for()
         return writes
 
+    def test_inherited_vote_needs_explicit_confirmation_or_withdrawal(self):
+        page = self.page
+        self.open_ballot(member="hanssen", can_vote=True, material="carried",
+                         own=dict(decision="拒绝", note="原话", origin_week="2026-12-09"))
+        save, editor = page.locator(".mi-save-opinion"), page.locator(".mi-own-opinion")
+
+        def answer(route):
+            patch = route.request.post_data_json
+            row = dict(username="hanssen", decision=patch.get("decision", "拒绝"), note=patch["note"])
+            if "decision" not in patch:
+                row.update(origin_week="2026-12-09")
+            route.fulfill(json=dict(topic_id="45", week=WEEK, username="hanssen", number=2, bucket="pending",
+                                    can_vote=True, material="carried", items=[row], ballot_rules=ballot_rules(),
+                                    votes={"拒绝": 1} if row["decision"] else {}))
+
+        page.route("**/api/meeting-items/opinions", answer)
+
+        def submit(button):
+            with page.expect_request("**/api/meeting-items/opinions") as post:
+                button.click()
+            page.locator(".mi-reload-opinions:enabled").wait_for()
+            return post.value.post_data_json
+
+        editor.fill("补充意见")
+        self.assertEqual(save.inner_text(), "保留原票，更新留言")
+        self.assertEqual(submit(save), dict(topic_id="45", week=WEEK, number=2, material="carried", note="补充意见"))
+        self.assertEqual(save.inner_text(), "本周继续「拒绝」")
+        self.assertEqual(submit(save)["decision"], "拒绝")
+        page.locator(".mi-opinion-buttons [aria-pressed=true]").click()
+        save.click()
+        warning = page.locator(".mi-withdraw-dialog")
+        self.assertEqual(submit(warning.get_by_role("button", name="撤票并留言"))["decision"], "")
+
+    def test_comment_omits_existing_funding_and_scene(self):
+        page = self.page
+        self.open_ballot(member="hanssen", can_vote=True, material="original", scene="milestone",
+                         own=dict(decision="通过评审", budget="40%", note="已阅"))
+        page.locator(".mi-own-opinion").fill("只补充依据")
+        with page.expect_request("**/api/meeting-items/opinions") as post:
+            page.locator(".mi-save-opinion").click()
+        self.assertEqual(post.value.post_data_json, dict(topic_id="45", week=WEEK, number=2,
+                                                         material="original", note="只补充依据"))
+
     def test_stale_note_is_preserved_without_adopting_a_newer_vote_on_refresh(self):
         p = self.page
         writes = self.open_ballot(member="hanssen", can_vote=True, material="original")
@@ -726,8 +769,8 @@ class MeetingUI(unittest.TestCase):
         with p.expect_request("**/api/meeting-items/opinions") as request:
             save.click()
         data = request.value.post_data_json
-        self.assertEqual((data["material"], data["note"]), ("new", "核对后的补充"))
         self.assertNotIn("decision", data)
+        self.assertEqual((data["material"], data["note"]), ("new", "核对后的补充"))
 
     def test_reopening_a_project_keeps_the_version_of_unsent_changes(self):
         p = self.page
@@ -803,8 +846,8 @@ class MeetingUI(unittest.TestCase):
         with p.expect_request("**/api/meeting-items/opinions") as post:
             p.locator(".mi-save-opinion").click()
         body = post.value.post_data_json
-        self.assertEqual((body["note"], body["material"]), ("我写的意见", "new"))
         self.assertNotIn("decision", body)
+        self.assertEqual((body["note"], body["material"]), ("我写的意见", "new"))
         p.locator(".mi-opinion-notice", has_text="请刷新意见").wait_for()
         self.assertTrue(p.locator(".mi-save-opinion").is_disabled())
 
@@ -850,8 +893,7 @@ class MeetingUI(unittest.TestCase):
         with p.expect_request("**/api/meeting-items/opinions") as post:
             p.locator(".mi-save-opinion").click()
         body = post.value.post_data_json
-        self.assertEqual((body["material"], body["note"]), ("new", "金额已核对"))
-        self.assertTrue({"decision", "review_scene", "budget", "budget_basis"}.isdisjoint(body))
+        self.assertEqual(body, dict(topic_id="45", week=WEEK, number=2, material="new", note="金额已核对"))
 
     def test_refresh_cannot_silently_discard_a_note_when_the_round_ends(self):
         p = self.page

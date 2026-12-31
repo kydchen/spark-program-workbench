@@ -319,6 +319,34 @@ class DraftSafetyUI(unittest.TestCase):
         self.ui.dialog.wait_for(state="detached")
         self.assertFalse(self.leaving_warns())
 
+    def test_pending_material_check_keeps_a_stored_draft_and_requires_review(self):
+        self.ui.view.update(suspended=True, materials=dict(pending=True), can_check_topic=True, can_refresh_topic=False)
+        self.ui.open()
+        self.ui.note.fill("先核对申请人补件")
+        self.ui.view.update(suspended=False, materials=dict(pending=False), material="changed")
+        self.p.route("**/api/meeting-items/check-topic", lambda route: route.fulfill(json=dict(
+            self.ui.view, topic_check=dict(outcome="updated", changed_floors=[]))))
+        self.p.get_by_role("button", name="检查本项目更新").click()
+        keep = self.p.locator(".mi-keep-opinion")
+        keep.wait_for()
+        self.assertTrue(self.ui.save.is_disabled())
+        self.assertEqual(self.ui.note.input_value(), "先核对申请人补件")
+        keep.click()
+        self.assertFalse(self.ui.save.is_disabled())
+        self.assertEqual(self.ui.posts, [])
+
+    def test_pending_material_check_stops_if_tab_could_not_preserve_the_draft(self):
+        self.ui.view.update(suspended=True, materials=dict(pending=True), can_check_topic=True, can_refresh_topic=False)
+        self.ui.open()
+        self.p.evaluate("()=>{Storage.prototype.setItem=()=>{throw new DOMException('QuotaExceededError')}}")
+        self.ui.note.fill("草稿暂存失败")
+        calls = []
+        self.p.route("**/api/meeting-items/check-topic", lambda route: calls.append(route.request.url) or route.abort())
+        self.p.get_by_role("button", name="检查本项目更新").click()
+        self.p.locator(".mi-opinion-notice", has_text="有未提交内容").wait_for()
+        self.assertEqual(self.ui.note.input_value(), "草稿暂存失败")
+        self.assertEqual(calls, [])
+
     def test_a_single_project_update_keeps_the_draft_but_requires_review(self):
         self.ui.view.update(suspended=True, materials=dict(pending=True), can_refresh_topic=True)
         self.ui.open()

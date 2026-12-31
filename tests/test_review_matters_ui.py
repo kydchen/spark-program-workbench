@@ -31,7 +31,7 @@ class ReviewMattersUI(unittest.TestCase):
                          hint="请核对申请人最新楼层。")
         self.p.route("**/api/meeting-items/matters", self.submit)
 
-    def open(self, member="zz_tovarishch", *, payment=False, old_server=False, advice=None):
+    def open(self, member="zz_tovarishch", *, payment=False, old_server=False, advice=None, checks=None):
         can_vote = member != live.LIAISON
         self.data.update(can_propose=can_vote, can_vote=can_vote, can_merge=not can_vote,
                          can_comment=True, can_discover=can_vote)
@@ -46,6 +46,10 @@ class ReviewMattersUI(unittest.TestCase):
                             bucket="in_progress", can_vote=can_vote, material="primary-4",
                             execution=dict(scene=self.data["items"][0]["kind"],
                                            choices=self.data["items"][0]["choices"]))
+        if checks is not None:
+            self.payload.update(materials=dict(basis_floor=20, latest_floor=20), can_refresh_topic=not can_vote)
+            if checks:
+                self.payload["can_check_topic"] = True
         if not old_server:
             self.payload["matters"] = self.data
         self.ui.room["member"] = member
@@ -76,6 +80,135 @@ class ReviewMattersUI(unittest.TestCase):
     def click(self, name):
         self.p.get_by_role("button", name=name, exact=True).click()
 
+    def submit_matter(self):
+        self.dialog.get_by_role("button", name="提交本项意见", exact=True).click()
+
+    def material_check(self, member, *, legacy=False):
+        import test_cellcat_replay as cell
+        floor = cell.source_posts()[-1]["post_number"]
+        self.change = dict(outcome="review", version="week-and-evidence", changed_floors=[floor],
+                           message="新材料待联络员核对")
+        self.open(member, checks=not legacy)
+
+        def reply(route):
+            self.posts.append(route.request.post_data_json)
+            if route.request.url.endswith("/check-topic"):
+                return route.fulfill(json=dict(self.payload, topic_check=self.change))
+            route.fulfill(json=dict(self.payload, number=5, materials=dict(basis_floor=floor, latest_floor=floor)))
+
+        self.p.route("**/api/meeting-items/check-topic", reply)
+        self.p.route("**/api/meeting-items/refresh-topic", reply)
+
+    def test_check_links_to_real_floor_without_permission_to_adopt(self):
+        self.material_check("hanssen")
+        editor = self.p.locator(".mi-own-opinion")
+        editor.fill("尚未写完")
+        self.click("检查本项目更新")
+        self.assertFalse(self.posts)
+        self.assertEqual(editor.input_value(), "尚未写完")
+        self.p.locator(".mi-opinion-notice", has_text="有未提交内容").wait_for()
+        editor.fill("")
+        self.click("检查本项目更新")
+        period = self.p.locator(".mi-period").filter(has_text=self.change["message"])
+        self.assertEqual(period.get_by_text("#23", exact=True).get_attribute("href"), "https://talk.nervos.org/t/11308/23")
+        self.assertFalse(self.p.get_by_text("采用本项目材料").count())
+        self.assertEqual(self.posts, [dict(topic_id="11308", week="2026-12-23")])
+
+    def test_liaison_must_confirm_the_checked_version(self):
+        self.material_check(live.LIAISON)
+        self.assertFalse(self.p.get_by_text("采用本项目材料").count())
+        self.click("检查本项目更新")
+        prompts = []
+        self.p.once("dialog", lambda d: (prompts.append(d.message), d.dismiss()))
+        self.click("采用本项目材料")
+        self.assertIn("其他委员计票", prompts[0])
+        self.assertIn("11308", prompts[0])
+        self.assertEqual(len(self.posts), 1)
+        self.p.once("dialog", lambda d: d.accept())
+        self.click("采用本项目材料")
+        self.p.locator(".mi-period").filter(has_text="评审依据 #23").wait_for()
+        subject = dict(topic_id="11308", week="2026-12-23")
+        self.assertEqual(self.posts, [subject, dict(subject, version=self.change["version"])])
+
+    def test_mismatched_session_or_stale_result_cannot_adopt(self):
+        self.material_check(live.LIAISON)
+        self.click("检查本项目更新")
+        self.p.get_by_text("采用本项目材料").wait_for()
+        self.p.evaluate("state.session.forum_username='hanssen'")
+        self.click("采用本项目材料")
+        self.assertEqual(len(self.posts), 1)
+        self.p.evaluate("state.session.forum_username='xingtianchunyan'")
+        self.p.route("**/api/meeting-items/refresh-topic", lambda route:
+                     route.fulfill(status=409, json=dict(error="请重新检查材料")))
+        self.p.once("dialog", lambda d: d.accept())
+        self.click("采用本项目材料")
+        self.p.locator(".mi-opinion-status").filter(has_text="请重新检查材料").wait_for()
+        self.assertFalse(self.p.get_by_text("采用本项目材料").count())
+        self.assertTrue(self.p.get_by_text("检查本项目更新").is_enabled())
+
+    def test_slow_check_does_not_replace_another_project(self):
+        self.material_check(live.LIAISON)
+        held = []
+        self.p.route("**/api/meeting-items/check-topic", lambda route: held.append(route))
+        with self.p.expect_request("**/api/meeting-items/check-topic"):
+            self.click("检查本项目更新")
+        self.p.evaluate("showMiDetail({post_id:'10644',title:'Tranfr'},'In-Progress')")
+        self.p.locator(".mi-own-opinion:enabled").fill("保留新项目输入")
+        with self.p.expect_response("**/api/meeting-items/check-topic"):
+            held[0].fulfill(json=dict(self.payload, topic_check=self.change))
+        self.assertEqual(self.p.locator("#miDetailBody").get_attribute("data-topic"), "10644")
+        self.assertEqual(self.p.locator(".mi-own-opinion").input_value(), "保留新项目输入")
+        self.assertFalse(self.p.get_by_text("采用本项目材料").count())
+
+    def test_legacy_liaison_refresh_retains_original_contract(self):
+        self.material_check(live.LIAISON, legacy=True)
+        self.assertFalse(self.p.get_by_text("检查本项目更新").count())
+        self.p.once("dialog", lambda d: d.accept())
+        self.click("更新本项目材料")
+        self.p.locator(".mi-period").filter(has_text="评审依据 #23").wait_for()
+        self.assertEqual(self.posts, [dict(topic_id="11308", week="2026-12-23")])
+
+    def test_batch_only_reports_pending_and_failed_results_preserving_input(self):
+        self.material_check(live.LIAISON)
+        self.p.locator(".mi-own-opinion").fill("保留当前意见")
+        checks = {"11308": self.change, "10644": dict(outcome="failed", message="采集不完整")}
+        self.p.route("**/api/meeting-items/refresh", lambda route:
+                     route.fulfill(json=dict(message="已核对两个项目", checks=checks)))
+        self.p.route("**/api/meeting-items/summarize", lambda route:
+                     (self.posts.append("summary"), route.fulfill(json={})))
+        self.p.locator("#miRefresh").click()
+        self.p.locator("#miRefresh:enabled").wait_for()
+        status = self.p.locator("#miStatus")
+        for label in ("已核对两个项目", "CellCat", "新材料待联络员核对", "10644", "采集不完整"):
+            self.assertIn(label, status.inner_text())
+        self.assertIn("/t/11308/23", status.get_by_text("#23", exact=True).get_attribute("href"))
+        self.assertEqual(self.p.locator(".mi-own-opinion").input_value(), "保留当前意见")
+        self.assertFalse(self.posts)
+
+    def test_large_batch_keeps_details_accessible_and_safe_batch_can_summarize(self):
+        self.material_check("hanssen")
+        checks = {topic: self.change for topic in ("11308", "10644", "10562")}
+        def scan(route):
+            route.fulfill(json=dict(message="请核对", checks=checks))
+        def summarize(route):
+            self.posts.append("summary")
+            route.fulfill(json={})
+        self.p.route("**/api/meeting-items/refresh", scan)
+        self.p.route("**/api/meeting-items/summarize", summarize)
+        self.p.locator("#miRefresh").click()
+        self.p.locator("#miRefresh:enabled").wait_for()
+        links = self.p.locator("#miStatus a")
+        self.assertTrue(links.first.is_hidden())
+        self.click("查看本次检查明细")
+        self.assertEqual(links.count(), 3)
+        self.assertTrue(links.first.is_visible())
+        self.assertFalse(self.posts)
+        checks = {"11308": dict(outcome="updated", changed_floors=[])}
+        self.p.locator("#miRefresh").click()
+        self.p.locator("#miRefresh:enabled").wait_for()
+        self.assertEqual(links.count(), 0)
+        self.assertEqual(self.posts, ["summary"])
+
     def test_question_correction_requires_confirmation_and_preserves_note(self):
         self.data["question_corrections"] = [dict(floor=22, dismissed=False, action="dismiss_question")]
         self.open(payment=True)
@@ -105,7 +238,7 @@ class ReviewMattersUI(unittest.TestCase):
         self.click("评审此项")
         self.dialog.get_by_label("本项表态").select_option("待补充说明")
         self.dialog.get_by_label("本项留言").fill("请确认 M4 交付")
-        self.click("提交本项意见")
+        self.submit_matter()
         self.p.locator(".mi-matter").filter(has_text="请确认 M4 交付").wait_for()
         self.assertEqual(self.p.locator(".mi-own-opinion").input_value(), "主事项未提交留言")
         self.assertNotIn("请确认 M4 交付", self.p.locator(".mi-opinion-list").inner_text())
@@ -115,6 +248,27 @@ class ReviewMattersUI(unittest.TestCase):
             dict(**base, action="propose", kind="final", floor=23, version="list-2"),
             dict(**base, action="vote", id="final", version="final-1", decision="待补充说明", note="请确认 M4 交付")])
 
+    def test_payment_note_omits_stale_vote_and_advice(self):
+        previous = dict(username="hanssen", decision="同意拨款", suggested_amount="45", suggested_currency="USD",
+                        needs_review=True, note="原话")
+        self.open("hanssen", payment=True, advice=dict(items=[previous]))
+        self.click("评审此项")
+        self.dialog.get_by_label("本项留言").fill("仅补充理由")
+        self.submit_matter()
+        self.dialog.wait_for(state="detached")
+        self.assertEqual(self.posts, [dict(action="vote", topic_id="10644", week="2026-11-04", id="payment",
+                                           version="payment-1", note="仅补充理由")])
+
+    def test_current_payment_note_preserves_advice_without_reconfirming(self):
+        previous = dict(username="hanssen", decision="同意拨款", suggested_amount="45", suggested_currency="USD")
+        self.open("hanssen", payment=True, advice=dict(items=[previous]))
+        self.click("评审此项")
+        self.dialog.get_by_label("本项留言").fill("核对凭证")
+        self.submit_matter()
+        self.dialog.wait_for(state="detached")
+        self.assertEqual(self.posts, [dict(action="vote", topic_id="10644", week="2026-11-04", id="payment",
+                                           version="payment-1", note="核对凭证")])
+
     def test_optional_advice_is_attached_only_to_an_approval(self):
         self.open("hanssen", payment=True, advice={})
         self.click("评审此项")
@@ -122,10 +276,10 @@ class ReviewMattersUI(unittest.TestCase):
         self.assertTrue(amount.is_hidden())
         self.dialog.get_by_label("本项表态").select_option("同意拨款")
         amount.fill("1000.00000001")
-        self.click("提交本项意见")
+        self.submit_matter()
         self.assertFalse(self.posts)
         self.dialog.get_by_label("币种").select_option("CKB")
-        self.click("提交本项意见")
+        self.submit_matter()
         self.dialog.wait_for(state="detached")
         self.assertEqual(self.posts, [dict(action="vote", topic_id="10644", week="2026-11-04", id="payment",
                                            version="payment-1", decision="同意拨款", note="",
@@ -146,10 +300,10 @@ class ReviewMattersUI(unittest.TestCase):
         self.dialog.get_by_label("本项表态").select_option("暂缓拨款")
         self.assertTrue(amount.is_hidden())
         self.p.once("dialog", lambda dialog: dialog.dismiss())
-        self.click("提交本项意见")
+        self.submit_matter()
         self.assertFalse(self.posts)
         self.p.once("dialog", lambda dialog: dialog.accept())
-        self.click("提交本项意见")
+        self.submit_matter()
         self.dialog.wait_for(state="detached")
         self.assertEqual((self.posts[0]["suggested_amount"], self.posts[0]["suggested_currency"]), ("", ""))
 
@@ -159,13 +313,13 @@ class ReviewMattersUI(unittest.TestCase):
         self.click("评审此项")
         self.dialog.get_by_label("本项表态").select_option("暂缓拨款")
         self.dialog.get_by_label("本项留言").fill("核对尾款凭证")
-        self.click("提交本项意见")
+        self.submit_matter()
         self.dialog.get_by_role("alert").filter(has_text="材料已更新").wait_for()
         self.assertTrue(self.p.evaluate("SparkEdits.hasUnsaved()"))
         self.assertTrue(self.dialog.locator("[type=submit]").is_disabled())
         self.assertEqual(self.dialog.get_by_label("本项留言").input_value(), "核对尾款凭证")
         self.p.once("dialog", lambda dialog: dialog.dismiss())
-        self.click("丢弃草稿")
+        self.dialog.get_by_role("button", name="丢弃草稿", exact=True).click()
         self.assertTrue(self.dialog.is_visible())
 
     def test_liaison_previews_dispute_without_transferring_votes(self):
@@ -191,7 +345,7 @@ class ReviewMattersUI(unittest.TestCase):
         self.click("评审此项")
         self.dialog.get_by_label("本项留言").fill("核对申请依据")
         self.p.evaluate("state.session.forum_username='hanssen'")
-        self.click("提交本项意见")
+        self.submit_matter()
         self.dialog.get_by_role("alert").filter(has_text="身份已变化").wait_for()
         self.assertEqual(self.posts, [])
 
