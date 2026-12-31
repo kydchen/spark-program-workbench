@@ -5,7 +5,7 @@ from urllib.parse import parse_qsl
 
 from . import (agenda_rounds, execution_context, forum_intake, mcp_access, mcp_history, mcp_tools,
                meeting_agenda, project_lifecycle, review_calendar as calendar,
-               review_materials, review_matters)
+               review_materials, review_matters, review_opening)
 from .forum import TALK_ORIGIN
 from .review_focus import Changed
 from .storage import checksum
@@ -17,10 +17,12 @@ HASH = re.compile("[a-f0-9]{64}")
 def _args(raw):
     if len(raw) > 512:
         raise ValueError
-    pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=9, errors="strict")
+    pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=11, errors="strict")
     args = dict(pairs)
     if (len(args) != len(pairs) or not all(args.values())
-            or set(args) - {"topic_id", "week", "subject", "limit", "after", "snapshot", "floor", "revision", "reference_revision"}
+            or set(args) - {"topic_id", "week", "subject", "limit", "after", "snapshot", "floor", "revision", "reference_revision", "format", "compare"}
+            or "compare" in args and (args["compare"] != "previous" or "week" not in args)
+            or args.get("format", "plain") not in {"structured", "plain"}
             or "topic_id" not in args or "subject" in args and "week" not in args
             or any(not NUMBER.fullmatch(args[k]) for k in ("topic_id", "limit", "after", "floor") if k in args)
             or any(not HASH.fullmatch(args[k]) for k in ("revision", "snapshot", "reference_revision") if k in args)
@@ -153,7 +155,8 @@ def _read(conn, topic):
         # Legacy MCP caches have no reliable post ID or public username. Refetch
         # timestamps are excluded from revision IDs even for this fallback.
         data, posts = mcp_history.load(conn, topic)
-        if not posts and not source and not conn.execute(
+        opening = review_opening.read(conn, topic) if not source else {}
+        if not posts and not source and not opening and not conn.execute(
                 "SELECT 1 FROM projects WHERE topic_id=? UNION ALL SELECT 1 FROM agenda_rounds WHERE topic_id=? LIMIT 1",
                 (topic, topic)).fetchone():
             raise LookupError
@@ -173,6 +176,23 @@ def _read(conn, topic):
                     stale=data["stale"] or _stale(conn, topic, data["as_of"]),
                     complete=bool(data["complete"] and not gaps and not any(
                         p["restricted"] or p["partial"] for p in rows.values())))
+        if opening:
+            # Keep observations separate. An older agenda may claim to be
+            # complete, but the opening verifies neither its text nor replies.
+            at = opening["observed_at"]
+            post = opening.get("post")
+            newer = _newer_mcp(conn, topic, opening)
+            hidden = dict(floor=1, post_id=None, restricted=True, link=f"{TALK_ORIGIN}/t/{topic}/1")
+            if post and newer and data["source"] == "agenda" and not meta["stale"]:
+                # A newer agenda can omit a now-hidden original.
+                if 1 not in rows:
+                    rows[1] = hidden
+                    meta.update(complete=False, opening_status="stale", gaps=forum_intake.gaps(rows))
+            else:
+                stale = newer or _stale(conn, topic, at)
+                rows = {1: _post(topic, 1, post, post["username"].casefold()) if post and not stale else hidden}
+                meta = dict(source="review_opening", observed_at=at, complete=False, stale=stale,
+                            opening_status="stale" if post and stale else opening["status"], gaps=[])
     meta.update(available=any(p.get("text") for p in rows.values()), total=len(rows),
                 restricted=sum(r["restricted"] for r in rows.values()))
     if meta["stale"]:
@@ -220,6 +240,11 @@ def query(conn, raw, member):
         from . import review_evidence, review_references
         meta["evidence"] = review_evidence.build(conn, topic, args, meta, rows)
         meta.update(review_references.view(conn, topic, args, member, meta["evidence"], meta["personal"]["primary"]))
+        if "compare" in args:
+            from . import review_cross_week
+            current = meta["source"] == "forum_intake" and not meta["stale"]
+            meta["cross_week"] = review_cross_week.build(conn, topic, args["week"], member,
+                                                         meta["personal"], rows, current)
     snapshot = checksum([topic, member, meta, {n: p.get("revision") for n, p in rows.items()}])
     if args.get("snapshot", snapshot) != snapshot:
         raise Changed
@@ -232,5 +257,8 @@ def query(conn, raw, member):
         posts = [rows[n] for n in numbers[:limit]]
         if len(numbers) > limit:
             after = posts[-1]["floor"]
+    if args.get("format") == "structured" and not meta["stale"] and meta["source"] in ("forum_intake", "review_opening"):
+        from . import review_format_store
+        review_format_store.attach(conn, topic, posts)
     return dict(schema="spark.review.thread.v1", topic_id=topic, snapshot=snapshot, posts=posts,
                 next_after=after, text_format="redacted_plain_text", **meta)

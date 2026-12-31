@@ -30,7 +30,7 @@ DETACHED = (
     "committee_payment_followup", "meeting_demo", "review_publication",
     "meeting_integrity", "minutes_authority", "personal_ai", "committee_tasks_frontend",
     "live_meeting", "review_queue_identity",
-    "cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "review_topic_refresh",
+    "cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "pr2_contract", "review_cross_week", "review_format", "review_format_http", "review_clauses", "request_rehearsal", "review_topic_refresh",
     "stage_consistency", "stage_consistency_ui",
     "grant_history", "funds_summary", "public_receipts", "funds_summary_ui", "history_coverage",
     "lifecycle_migration", "lifecycle_reviews", "lifecycle_replay", "project_lifecycle", "project_lifecycle_ui",
@@ -38,7 +38,7 @@ DETACHED = (
     "review_deadlines", "review_matters_ui", "talk_follow_ui",
     "increment_journal", "increment_sources", "increment_timeline", "increment_wallet",
     "increment_tasks", "increment_outcomes",
-    "evidence_increment", "review_evidence", "reference_text", "review_references",
+    "evidence_increment", "review_evidence", "review_opening", "reference_text", "review_references",
     "review_thread", "question_marks", "request_context", "payment_advice",
 )
 
@@ -53,7 +53,7 @@ ARCHIVE_FIXTURES = frozenset({
 })
 
 
-_REPLAY = {"cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "mcp_review_focus", "review_thread", "review_focus",
+_REPLAY = {"cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "pr2_contract", "review_cross_week", "review_format", "review_format_http", "review_clauses", "request_rehearsal", "mcp_review_focus", "review_thread", "review_focus",
            "lifecycle_replay", "question_marks", "payment_advice", "stage_consistency",
            "reference_text", "review_references", "review_evidence", "evidence_increment",
            "increment_sources", "increment_journal", "increment_timeline", "increment_tasks", "increment_outcomes"}
@@ -90,7 +90,7 @@ def run(path, *, detached=False, public_sources=None, windows=None):
             env["SPARK_CHAIN_ARCHIVE"] = str(public_sources.resolve() / "chain")
         if windows and path.stem.removeprefix("test_") in _REPLAY:
             env.update(windows)
-        if path.stem == "test_review_evidence" and public_sources is not None:
+        if path.stem in {"test_review_evidence", "test_review_opening"} and public_sources is not None:
             env["SPARK_PUBLIC_ARCHIVE"] = str(public_sources.resolve())
         if detached:
             env["SPARK_NOTION_MODE"] = "off"

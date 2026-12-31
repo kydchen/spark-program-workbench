@@ -48,8 +48,12 @@ class WeeklyPage(unittest.TestCase):
         p.set_default_timeout(5000)
         p.goto(self.base)
         p.locator('#meetingList button[data-week]').wait_for(state='attached')
-        p.click('#nav [data-section=meeting]')
-        p.locator('.nav-item[data-view=meetings]').click()
+        # Both views refresh the same endpoint used for export. A row can
+        # render from cached state before either navigation read is done.
+        with p.expect_response('**/api/business-records'):
+            p.click('#nav [data-section=meeting]')
+        with p.expect_response('**/api/business-records'):
+            p.locator('.nav-item[data-view=meetings]').click()
         p.locator('.wm-row').first.wait_for()
 
     def capture(self, request):
