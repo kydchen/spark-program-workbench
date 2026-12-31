@@ -110,7 +110,14 @@ class ReviewReaderUI(unittest.TestCase):
         self.change = lambda data: data.update(snapshot=prefix + data["snapshot"])
 
     def test_expansion_is_opt_in_and_returns_to_same_position_and_draft(self):
+        # The focus summary is inserted above the editor asynchronously. Wait
+        # for it before measuring, or scroll anchoring can change scrollTop.
+        focus = dict(schema="spark.review.focus.v1", topic_id=self.view["topic_id"], week=self.view["week"],
+                     subject="primary", floor=30, number=self.view["number"], scene="final",
+                     material_version=self.view["materials"]["version"], version="a" * 64)
+        self.p.route("**/api/meeting-items/focus?*", lambda route: route.fulfill(json=focus))
         self.ui.open()
+        self.p.locator(".mi-focus-summary[data-version]").wait_for()
         self.assertEqual(self.queries, [])
         self.ui.note.fill("原有留言")
         before = self.p.evaluate("""()=>{
