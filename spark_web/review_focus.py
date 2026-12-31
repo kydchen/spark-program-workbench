@@ -68,7 +68,8 @@ def locate(conn, topic, week, *, member, floor=None, subject=""):
     elif closed:
         reason = "原期或本轮已结束"
     elif materials["pending"]:
-        reason = "材料变化待复核" if materials["complete"] else "采集未完成"
+        reason = ("本期材料待同步" if materials["awaiting_sync"] else
+                  "材料变化待复核" if materials["complete"] else "采集未完成")
     elif not known:
         reason = "浏览楼层尚未核实"
     scene = execution.get("scene") or info.get("bucket") or ""

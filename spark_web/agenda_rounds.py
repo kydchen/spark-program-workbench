@@ -86,8 +86,20 @@ def prior_publication(conn, topic, week):
 def merge(info, rows):
     keyed = {i["username"]:i for i in info.get("inherited", [])}
     boundary = info.get("archived_at_boundary", {})
-    keyed.update((r["username"],dict(r)) for r in rows if r["updated_at"] >= info.get("since","")
-                 and r["updated_at"] != boundary.get(r["username"]))
+    for row in rows:
+        name = row["username"]
+        if row["updated_at"] < info.get("since", "") or row["updated_at"] == boundary.get(name):
+            continue
+        item = dict(row)
+        basis = info.get("opinion_bases", {}).get(name, {})
+        origin = basis.get("origin_week")
+        # A local note can overlay a frozen ballot only while that very
+        # ballot is still in scope (a late publication can remove it).
+        if origin and keyed.get(name, {}).get("origin_week") == origin:
+            item.update(decision=keyed[name]["decision"], origin_week=origin)
+        if item["decision"] and basis.get("decision_at"):
+            item["decision_at"] = basis["decision_at"]
+        keyed[name] = item
     for name, details in info.get("execution_ballots", {}).items():
         if name in keyed:
             keyed[name].update(details)
@@ -120,27 +132,30 @@ def weekly(conn, week):
 
 def record_basis(conn, topic, week, info, username, note_only):
     """Freeze what the server offered. Never infer a read receipt from a note."""
-    if not info:
-        return
     from .review_calendar import material
     prior = next((item for item in effective(conn, topic, week) if item["username"] == username), None) if note_only else None
+    if not info:
+        return prior
     info.get("archived_at_boundary", {}).pop(username, None)
     if not prior:
         info.setdefault("opinion_bases", {})[username] = dict(
             floor=info.get("floor"), version=material(info),
             request_floor=info.get("execution_targets", {}).get(username, ""))
-    elif prior.get("decision") and info.get("bucket") == "in_progress":
-        # A later comment is not a decision about a newly merged matter.
+    elif prior.get("decision"):
         basis = info.setdefault("opinion_bases", {}).setdefault(username, {})
-        basis.setdefault("decision_at", prior["updated_at"])
+        basis.setdefault("decision_at", prior.get("decision_at", prior["updated_at"]))
+        if prior.get("origin_week"):
+            basis["origin_week"] = prior["origin_week"]
     write(conn, topic, week, info)
+    return prior
 
 
 def period_reviews(info, items):
     """Read projection only. Never add previous opinions to effective votes."""
-    covered = {r["username"] for r in items if not r.get("origin_week")}
-    reviewers = set(covered)
-    pending = set()
+    reviewers = {r["username"] for r in items if not r.get("origin_week")}
+    covered = {r["username"] for r in items if r.get("decision") and not r.get("origin_week")}
+    pending = {r["username"] for r in items if r.get("decision") and r.get("origin_week")
+               and info.get("warning") and not info.get("closed")}
     history = []
     for old in reversed(info.get("past", [])):
         rows = []
@@ -153,7 +168,7 @@ def period_reviews(info, items):
                          and old.get("bucket") == info.get("bucket") and item.get("decision"))
             if needs:
                 pending.add(name)
-            if not previous:
+            if not previous and item.get("decision"):
                 covered.add(name)
             rows.append(dict(item, needs_review=needs,
                              basis=old.get("opinion_bases", {}).get(name)))
