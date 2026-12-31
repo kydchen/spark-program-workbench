@@ -68,7 +68,7 @@ class ReviewMattersUI(unittest.TestCase):
         elif body["action"] == "vote":
             item = next(row for row in self.data["items"] if row["id"] == body["id"])
             item["items"].append(dict(username=self.payload["username"], note=body["note"],
-                                      decision=body["decision"], updated_at="2026-12-29T11:00:00Z"))
+                                      decision=body.get("decision", ""), updated_at="2026-12-29T11:00:00Z"))
         elif body["action"] == "merge":
             self.data["items"][0]["merged_reviews"] = self.data["items"].pop()["items"]
         route.fulfill(json=self.payload)
@@ -136,6 +136,7 @@ class ReviewMattersUI(unittest.TestCase):
         self.open("hanssen", payment=True, advice=dict(items=[previous], suggestion_conflict=True,
                                                       history=[dict(previous, suggested_amount="80")]))
         self.assertIn("金额或币种有分歧", self.p.locator(".mi-matter").inner_text())
+        self.assertIn("建议 45 USD", self.p.locator(".mi-matter").inner_text())
         self.p.locator(".mi-matter summary").click()
         self.assertIn("建议 80 USD", self.p.locator(".mi-matter").inner_text())
         self.click("评审此项")
@@ -164,7 +165,7 @@ class ReviewMattersUI(unittest.TestCase):
         self.assertTrue(self.dialog.locator("[type=submit]").is_disabled())
         self.assertEqual(self.dialog.get_by_label("本项留言").input_value(), "核对尾款凭证")
         self.p.once("dialog", lambda dialog: dialog.dismiss())
-        self.click("取消")
+        self.click("丢弃草稿")
         self.assertTrue(self.dialog.is_visible())
 
     def test_liaison_previews_dispute_without_transferring_votes(self):
@@ -232,7 +233,7 @@ class ReviewMattersUI(unittest.TestCase):
         dialog.get_by_text("提交本项意见", exact=True).click()
         dialog.wait_for(state="detached")
         self.assertEqual(self.posts, [dict(action="vote", topic_id="10644", week="2026-11-04",
-                                           id="payment", version="payment-1", decision="", note="请核对 Tranfr 尾款")])
+                                           id="payment", version="payment-1", note="请核对 Tranfr 尾款")])
         # After the editor closes, following Talk is allowed to resume. Reload
         # the original topic and verify its saved comment stayed with it.
         p.evaluate("""window.postMessage({source:'spark-talk-extension',type:'active-topic',
@@ -292,7 +293,7 @@ class ReviewMattersUI(unittest.TestCase):
                             period_reviewers=3, pending_reviewers=["zz_tovarishch", "yixiu.ckbfans.bit"],
                             materials=dict(latest_floor=23, basis_floor=20, pending=True), suspended=True)
         self.p.locator(".mi-reload-opinions").click()
-        self.p.locator(".mi-period").filter(has_text="新材料尚未纳入主评审").wait_for()
+        self.p.locator(".mi-period").filter(has_text="材料尚未纳入主评审").wait_for()
         self.assertIn("3 人发表意见 · 2 人待复核", self.p.locator(".mi-period").inner_text())
         self.assertEqual(self.p.locator(".mi-opinion-list").inner_text().count("待本人复核，不计票"), 2)
         self.assertTrue(self.p.locator(".mi-tally").is_hidden())
