@@ -46,7 +46,7 @@ _NEGATIVE = re.compile(
     r"(?:approv(?:e|ed)|authori[sz](?:e|ed)|pa(?:y|id)|disburs(?:e|ed)|releas(?:e|ed)|sen[dt]|transfer(?:red)?)\b"
     r"|\bno (?:\w+ ){0,3}(?:payment|funds?|funding|disbursement|balance) "
     r"(?:has |have |been |was |is |yet )+(?:approved|authori[sz]ed|paid|released|sent|transferred)\b"
-    r"|(?:尚未|还未|没有|并未|暂未|暂时无法|尚无法|未)(?:被|获|获得|正式|予以)*(?:获批|批准|同意|支付|打款|拨付|发放|转账)")
+    r"|(?:尚未|还未|没有|并未|暂未|暂时无法|尚无法|暂时?不(?:予|会)?|未)(?:被|获|获得|正式|予以)*(?:获批|批准|同意|支付|打款|拨付|发放|转账)")
 _QUOTE = re.compile(
     r"(?:\b(?:you|the applicant|your report) (?:said|wrote|reported|stated|claimed|states?|says?)"
     r"|(?:你|您|申请人|报告)(?:在.{0,12}中)?(?:提到|写道|称|表示))\s*[:,]?\s*[\"“「]([^\"”」\n]+)[\"”」]")
