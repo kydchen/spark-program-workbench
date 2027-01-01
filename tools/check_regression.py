@@ -30,7 +30,7 @@ DETACHED = (
     "committee_payment_followup", "meeting_demo", "review_publication",
     "meeting_integrity", "minutes_authority", "personal_ai", "committee_tasks_frontend",
     "personal_ai_routing", "ai_connections", "ai_providers_ui", "ai_settings_permissions", "ai_transport",
-    "live_meeting", "review_queue_identity",
+    "live_meeting", "review_queue_identity", "clarification_api", "decision_guard",
     "cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "history_drafts", "pr2_contract", "review_cross_week", "review_format", "review_format_http", "review_clauses", "request_rehearsal", "review_topic_refresh",
     "stage_consistency", "stage_consistency_ui",
     "grant_history", "funds_summary", "public_receipts", "funds_summary_ui", "history_coverage",
@@ -54,7 +54,7 @@ ARCHIVE_FIXTURES = frozenset({
 })
 
 
-_REPLAY = {"ai_transport", "ai_connections", "ai_providers_ui", "history_drafts", "personal_ai", "cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "pr2_contract", "review_cross_week", "review_format", "review_format_http", "review_clauses", "request_rehearsal", "mcp_review_focus", "review_thread", "review_focus",
+_REPLAY = {"clarification_api", "ai_transport", "ai_connections", "ai_providers_ui", "history_drafts", "personal_ai", "cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "pr2_contract", "review_cross_week", "review_format", "review_format_http", "review_clauses", "request_rehearsal", "mcp_review_focus", "review_thread", "review_focus",
            "lifecycle_replay", "question_marks", "payment_advice", "stage_consistency",
            "reference_text", "review_references", "review_evidence", "evidence_increment",
            "increment_sources", "increment_journal", "increment_timeline", "increment_tasks", "increment_outcomes"}
@@ -65,8 +65,12 @@ def _windows(public_sources, folder):
     from tools import source_archive, source_talk
     archive = source_archive.Archive(public_sources / "talk", offline=True)
     env = {}
-    for name, topic, floor in (("CELLCAT", 11308, 23), ("TRANFR", 10644, 30),
+    for name, topic, floor in (("CELLCAT", 11308, 23), ("TRANFR", 10644, 30), ("CORVEN", 10807, 48),
                                ("SAIL", 10562, 34), ("PAYMOD", 11421, 7), ("SEEDSONG", 10997, 21)):
+        # Pre-Corven archives still run the embedded public example.
+        if name == "CORVEN" and not any(row["url"] == f"{source_talk.TALK_ORIGIN}/t/{topic}.json"
+                                         for row in archive.manifest()):
+            continue
         data = source_talk.collect(archive.fetch, topic)
         posts = [p for p in data["post_stream"]["posts"] if p["post_number"] <= floor]
         if data["issues"] or not posts or posts[-1]["post_number"] != floor:
