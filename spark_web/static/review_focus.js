@@ -72,6 +72,7 @@ window.SparkReviewFocus=(()=>{
       if(editorChanged||entry.changed)parts.push('材料或事项已变，请保留输入并刷新核对');
       if(result.pause_reason)parts.push(result.pause_reason);
       if(miFollowingTalk()&&!miWindowScoped)parts.push('旧扩展不区分窗口，多窗口时请暂停跟随');
+      line.classList.toggle('mi-focus-changed',Boolean(editorChanged||entry.changed));
       line.textContent=parts.filter(Boolean).join(' · ');
       line.hidden=false;
       line.dataset.version=result.version;
