@@ -1901,18 +1901,37 @@ function copyTemplateText(){
 /* ============================== AI 起草 ============================== */
 const AI_MODELS={"kimi":["moonshot-v1-8k","moonshot-v1-32k","moonshot-v1-128k","moonshot-v1-auto"],"siliconflow":["deepseek-ai/DeepSeek-V4-Flash","deepseek-ai/DeepSeek-V3","deepseek-ai/DeepSeek-R1","Qwen/Qwen3.6-27B","Qwen/Qwen3-235B-A22B","Qwen/QwQ-32B","Pro/moonshotai/Kimi-K2.6","Pro/Qwen/Qwen3-235B-A22B","zai-org/GLM-5.2","Pro/MiniMaxAI/MiniMax-M2.5"]};
 const DRAFT_BUCKET_LABELS={in_progress:'In-Progress',pending:'Pending',submitted:'Submitted',pre_review:'Pre-review'};
+// New servers supply a single catalog for settings and drafting. Keep the
+// previous two presets only for older workbench responses.
+function hasAIProviders(){return Array.isArray(state?.ai_providers)&&state.ai_providers.length>0}
+function aiProviders(){
+  return hasAIProviders()?state.ai_providers:[
+    {id:'siliconflow',label:'Silicon Flow',models:AI_MODELS.siliconflow},
+    {id:'kimi',label:'Kimi',models:AI_MODELS.kimi}
+  ];
+}
+function aiProvider(id){return aiProviders().find(item=>item.id===id)}
 function effectiveAI(){return state.effective_ai||state.ai||{}}
+function aiLabel(ai){
+  const scope=ai.scope==='personal'?'个人':'共用';
+  const provider=ai.unavailable?'配置不可用':aiProvider(ai.provider)?.label||ai.provider||'未配置';
+  return scope+'配置 · '+provider+(ai.base_url?' · '+ai.base_url:'');
+}
+function aiSummary(ai){
+  const key=ai.has_key?'密钥已配置':ai.has_key===false?'尚未配置密钥':'';
+  return [aiLabel(ai),ai.model,key].filter(Boolean).join(' · ');
+}
 function renderDraftModel(){
   const model=$('#draftModel'),ai=effectiveAI();
-  const identity=JSON.stringify([state.session?.forum_username,ai.scope,ai.provider,ai.model]);
+  const identity=JSON.stringify([state.session?.forum_username,ai.scope,ai.provider,ai.base_url,ai.model]);
   const selected=model.dataset.aiDefault===identity?model.value:ai.model;
   model.dataset.aiDefault=identity;
-  $('#draftAIScope').textContent=state.can_manage_personal_ai?(ai.scope==='personal'?' · 个人':' · 共用'):'';
+  $('#draftAIScope').textContent=state.can_manage_personal_ai||hasAIProviders()?' · '+aiLabel(ai):'';
   if(ai.unavailable){
-    model.replaceChildren(new Option('请在设置中恢复个人 AI',''));
+    model.replaceChildren(new Option('请在设置中恢复'+(ai.scope==='personal'?'个人':'共用')+' AI',''));
     return;
   }
-  const names=new Set(AI_MODELS[ai.provider]||AI_MODELS.siliconflow);
+  const names=new Set(aiProvider(ai.provider)?.models||[]);
   if(ai.model)names.add(ai.model);
   model.replaceChildren(...[...names].map(name=>new Option(name,name)));
   if(names.has(selected))model.value=selected;
@@ -2169,8 +2188,11 @@ async function loadMeetingDraftPlan(){
 }
 $('#openAgenda').onclick=()=>switchView('meeting-items');
 function draftGenerationOptions(){
+  // A partial or older workbench snapshot may not include AI metadata. Let
+  // the server resolve the saved route instead of guessing a provider.
+  const provider=effectiveAI().provider;
   return {character:$('#draftCharacter').value,knowledge_mode:$('#draftKnowledge').value,
-    provider:effectiveAI().provider||'siliconflow',model:$('#draftModel').value,use_weekly_report:$('#draftUseWeekly').checked};
+    ...(provider?{provider,model:$('#draftModel').value}:{}),use_weekly_report:$('#draftUseWeekly').checked};
 }
 function meetingDraftPayload(row,options=draftGenerationOptions(),plan=meetingDraftPlan){
   const common={...options,template:row.template,topic_url:row.main_post_url};
@@ -2499,7 +2521,7 @@ function confirmFirstPayment(data){
 async function requestReplyDraft(payload,isCurrent=()=>true){
   const send=async terms=>await api('/api/ai/draft',{method:'POST',body:JSON.stringify({
     ...payload,approval_preview:true,...(terms?{approval_terms:terms}:{})
-  })});
+  })},false);
   try{return await send()}
   catch(error){
     if(!isCurrent()||error.status!==409||!error.approvalConfirmation)throw error;
@@ -5893,90 +5915,171 @@ function clearAIKeyInputs(){
   $('#personalKey').value='';
 }
 window.addEventListener('pagehide',clearAIKeyInputs);
-function setAIModelChoices(personal){
-  const prefix=personal?'#personal':'#setting';
-  const provider=$(prefix+'Provider').value;
-  const models=AI_MODELS[provider]||AI_MODELS.siliconflow;
-  const saved=personal?state.personal_ai:state.ai;
-  const sameProvider=saved?.provider===provider;
-  $(prefix+'Key').value='';
-  $(personal?'#personalModels':'#sharedModels').replaceChildren(...models.map(name=>new Option(name,name)));
-  const preferred=sameProvider?saved.model:state.ai?.provider===provider?state.ai.model:'';
-  $(prefix+'Model').value=preferred||models[0];
-  if(personal){
-    $('#personalKey').placeholder=sameProvider&&saved.has_key?'已保存，留空保留个人 Key':'请输入自己的 API Key';
-  }
+function aiSettingsForm(personal){
+  const field=name=>$((personal?'#personal':'#setting')+name);
+  return {
+    personal,scope:personal?'personal':'shared',label:personal?'个人':'共用',
+    allowed:(personal?state?.can_manage_personal_ai:state?.can_manage_ai_settings)===true,
+    saved:(personal?state?.personal_ai:state?.ai)||{},
+    provider:field('Provider'),model:field('Model'),key:field('Key'),
+    endpoint:field('Endpoint'),url:field('BaseUrl'),
+    test:field('Test'),status:field('TestStatus'),
+    save:$(personal?'#savePersonalAI':'#saveSettings')
+  };
 }
-$('#settingProvider').onchange=()=>setAIModelChoices(false);
-$('#personalProvider').onchange=()=>setAIModelChoices(true);
+function sameAIEndpoint(form){
+  return form.saved.provider===form.provider.value&&(form.saved.base_url||'')===form.url.value.trim();
+}
+function savedAISelected(form){
+  return sameAIEndpoint(form)&&form.saved.model===form.model.value.trim()&&!form.key.value&&
+    (!form.personal||form.saved.enabled===$('#personalEnabled').checked);
+}
+function updateAIConnection(form){
+  const {personal,allowed,saved,key,test,status}=form;
+  const reusable=saved.has_key&&sameAIEndpoint(form);
+  key.placeholder=personal?(reusable?'已保存，留空保留个人 Key':'请输入自己的 API Key'):
+    (!reusable&&!form.endpoint.hidden?'更换地址或协议须填写对应的共用 Key':'留空保留该服务商已有的 Key');
+  test.hidden=status.hidden=!allowed||!hasAIProviders();
+  const ready=saved.has_key&&!saved.unavailable&&(!personal||saved.enabled)&&savedAISelected(form);
+  test.disabled=test.hidden||!ready||!!test.dataset.busy||form.save.disabled;
+  status.classList.remove('aiError');
+  status.textContent=test.hidden?'':!ready?(personal?'请先启用并保存个人配置，再测试连接。':'请先保存共用配置，再测试连接。'):
+    test.dataset.busy?'正在测试连接…':'仅用已保存配置发送固定短句，不含项目材料，可能产生费用。';
+}
+function setAIModelChoices(form){
+  const {personal,saved,provider,key,endpoint,url,model}=form;
+  const item=aiProvider(provider.value),models=item?.models||[];
+  const same=saved.provider===provider.value;
+  key.value='';
+  endpoint.hidden=!form.allowed||!item?.custom;
+  url.value=item?.custom&&same?saved.base_url||'':'';
+  url.disabled=endpoint.hidden;
+  $(personal?'#personalModels':'#sharedModels').replaceChildren(...models.map(name=>new Option(name,name)));
+  const preferred=same?saved.model:!item?.custom&&state.ai?.provider===provider.value?state.ai.model:'';
+  model.value=preferred||models[0]||'';
+  updateAIConnection(form);
+}
 function renderAISettingsAccess(){
-  const allowed=state.can_manage_ai_settings===true,team=state.config.team_mode;
+  const team=state.config.team_mode,allowed=state.can_manage_ai_settings===true;
   $('#aiSettingsTitle').textContent=team?'共用 AI 服务':'AI 服务';
   $('#saveSettings').textContent=team?'保存共用设置':'保存 AI 设置';
   $('#aiSettingsWrite').hidden=!allowed;
-  for(const id of ['#settingProvider','#settingModel','#settingKey','#saveSettings'])$(id).disabled=!allowed;
-  $('#settingProvider').value=state.ai?.provider||'siliconflow';
-  setAIModelChoices(false);
   $('#aiSettingsHint').textContent=allowed
     ?(team?'联络员和三位表决委员都可修改。保存后影响使用共用配置的成员和后台自动任务。':'')
     :'当前账号无权修改共用 AI 设置。';
-
   const own=state.can_manage_personal_ai===true,personal=own?state.personal_ai:null;
   $('#personalAISettings').hidden=!own;
-  for(const item of $$('#personalAISettings input, #personalAISettings select, #personalAISettings button'))item.disabled=!own;
+  $('#personalEnabled').disabled=!own;
   $('#personalEnabled').checked=!!personal?.enabled;
-  $('#personalProvider').value=personal?.provider||state.ai?.provider||'siliconflow';
-  $('#personalModel').value='';
-  $('#personalKey').value='';
+  $('#clearPersonalAI').disabled=!personal?.has_key&&!personal?.unavailable;
+  for(const form of [aiSettingsForm(false),aiSettingsForm(true)]){
+    for(const field of [form.provider,form.model,form.key,form.save])field.disabled=!form.allowed;
+    const catalog=aiProviders();
+    form.provider.replaceChildren(...catalog.map(item=>new Option(item.label,item.id)));
+    const preferred=form.saved.provider||state.ai?.provider||'siliconflow';
+    form.provider.value=aiProvider(preferred)?preferred:catalog[0].id;
+    setAIModelChoices(form);
+  }
   $('#effectiveAIStatus').textContent='';
   if(isGuest()){
     $('#draftModel').replaceChildren();
     delete $('#draftModel').dataset.aiDefault;
     $('#draftAIScope').textContent='';
+    $('#weeklyAIStatus').textContent='';
   }
   if(!own)return;
-  setAIModelChoices(true);
-  $('#clearPersonalAI').disabled=!personal?.has_key&&!personal?.unavailable;
   const ai=effectiveAI(),status=$('#effectiveAIStatus');
   status.classList.toggle('aiError',!!ai.unavailable);
-  status.textContent=ai.unavailable?'个人配置无法读取，AI 调用已暂停。请重新填写并保存，或清除个人设置以使用共用配置。':
-    ['当前使用'+(ai.scope==='personal'?'个人配置':'共用配置'),ai.provider==='kimi'?'Kimi':'Silicon Flow',
-      ai.model,ai.has_key?'密钥已配置':'尚未配置密钥'].join(' · ');
+  status.textContent=ai.unavailable&&ai.scope==='personal'?
+    '个人配置无法读取，AI 调用已暂停。请重新填写并保存，或清除个人设置以使用共用配置。':
+    '当前使用'+aiSummary(ai);
 }
-async function savePersonalAI(clear){
-  if(!state?.can_manage_personal_ai)return;
-  if(clear&&!confirm('确定清除我的个人模型和密钥并恢复使用共用配置？'))return;
-  const data=clear?{clear:true}:{
-    provider:$('#personalProvider').value,model:$('#personalModel').value.trim(),
-    enabled:$('#personalEnabled').checked,api_key:$('#personalKey').value.trim()
-  };
-  $('#personalKey').value='';
-  $('#savePersonalAI').disabled=$('#clearPersonalAI').disabled=true;
+async function testAIConnection(form){
+  const {test,status,scope,label,saved}=form;
+  if(!form.allowed||test.disabled||!savedAISelected(form))return;
+  if(!confirm('测试已保存的'+aiLabel({...saved,scope})+' · '+saved.model+
+      '？仅发送固定短句，不含项目材料，可能产生费用。'))return;
+  const current=captureReadSession();
+  test.dataset.busy='1';
+  updateAIConnection(form);
+  let result,failed=false;
   try{
-    await api('/api/settings/ai/personal',{method:'POST',body:JSON.stringify(data)});
-    await load();
-    toast(clear?'个人 AI 设置已清除':'个人 AI 设置已保存');
-  }catch(e){toast(e.message,true)}
+    const reply=await api('/api/ai/test-connection',{method:'POST',body:JSON.stringify({scope})},false);
+    if(!reply.ok||reply.provider!==saved.provider||reply.model!==saved.model||reply.scope!==scope)
+      throw new Error('测试结果与当前配置不符，请刷新后核对。');
+    result=label+'连接成功 · '+reply.model+' · '+reply.elapsed_ms+' 毫秒';
+  }catch(error){failed=true;result=error.message}
   finally{
-    $('#savePersonalAI').disabled=!state?.can_manage_personal_ai;
-    $('#clearPersonalAI').disabled=!state?.can_manage_personal_ai||(!state.personal_ai?.has_key&&!state.personal_ai?.unavailable);
+    delete test.dataset.busy;
+    updateAIConnection(aiSettingsForm(form.personal));
+    if(current()&&savedAISelected(form)){
+      status.classList.toggle('aiError',failed);
+      status.textContent=result;
+    }
   }
 }
-$('#savePersonalAI').onclick=()=>savePersonalAI(false);
-$('#clearPersonalAI').onclick=()=>savePersonalAI(true);
-$("#saveSettings").onclick=async()=>{
-  if(!state?.can_manage_ai_settings)return;
-  const button=$('#saveSettings');
-  const data={provider:$('#settingProvider').value,model:$('#settingModel').value,api_key:$('#settingKey').value};
-  $('#settingKey').value='';
-  button.disabled=true;
+function aiSavePayload(form){
+  const {personal,saved,label}=form;
+  const provider=form.provider.value,model=form.model.value.trim(),api_key=form.key.value.trim();
+  const item=aiProvider(provider),data={provider,model,api_key};
+  if(personal){
+    data.enabled=$('#personalEnabled').checked;
+    if(!data.enabled&&saved.enabled&&saved.has_key){
+      if((api_key||!sameAIEndpoint(form)||model!==saved.model)&&
+          !confirm('停用后将恢复共用配置。本次输入不会保存，仍保留之前的个人设置。继续停用？'))return;
+      return {provider:saved.provider,model:saved.model,enabled:false,api_key:'',
+        ...(saved.base_url?{base_url:saved.base_url}:{})};
+    }
+  }
+  if(!item||!model)throw new Error('请先选择服务商并填写模型 ID。');
+  if(item.custom){
+    data.base_url=form.url.value.trim();
+    let url;
+    try{url=new URL(data.base_url)}catch{}
+    if(!url||url.protocol!=='https:'||url.port||url.username||url.password||/[?#]/.test(data.base_url))
+      throw new Error('请填写可信的公网 HTTPS 根地址，不含凭证、查询参数或片段。');
+  }
+  if(!api_key&&(personal||item.custom)&&(!sameAIEndpoint(form)||!saved.has_key))
+    throw new Error('首次配置或更换服务商、协议、地址时须填写对应的'+label+' API Key。');
+  if(item.custom&&!confirm('确认将'+label+' AI 服务设为 '+item.label+' · '+data.base_url+
+      '？该服务会收到密钥及 AI 处理的内部材料。'+(personal?'':'此设置影响使用共用配置的成员和后台任务。')))return;
+  return data;
+}
+async function saveAISettings(form,clear=false){
+  const {personal,save,key}=form;
+  if(!form.allowed||save.disabled)return;
+  if(clear&&!confirm('确定清除我的个人模型和密钥并恢复使用共用配置？'))return;
+  let data;
+  try{data=clear?{clear:true}:aiSavePayload(form)}
+  catch(error){toast(error.message,true);return}
+  if(!data)return;
+  key.value='';
+  save.disabled=true;
+  if(personal)$('#clearPersonalAI').disabled=true;
+  updateAIConnection(form);
   try{
-    await api('/api/settings/ai',{method:'POST',body:JSON.stringify(data)});
+    await api(personal?'/api/settings/ai/personal':'/api/settings/ai',{method:'POST',body:JSON.stringify(data)});
     await load();
-    toast('AI 设置已保存');
+    toast(clear?'个人 AI 设置已清除':personal?'个人 AI 设置已保存':'AI 设置已保存');
   }catch(e){toast(e.message,true)}
-  finally{button.disabled=!state?.can_manage_ai_settings}
-};
+  finally{
+    const fresh=aiSettingsForm(personal);
+    save.disabled=!fresh.allowed;
+    if(personal)$('#clearPersonalAI').disabled=!fresh.allowed||(!fresh.saved.has_key&&!fresh.saved.unavailable);
+    updateAIConnection(fresh);
+  }
+}
+for(const personal of [false,true]){
+  const form=aiSettingsForm(personal);
+  const update=()=>updateAIConnection(aiSettingsForm(personal));
+  form.provider.onchange=()=>setAIModelChoices(aiSettingsForm(personal));
+  form.url.oninput=()=>{form.key.value='';update()};
+  form.model.oninput=form.key.oninput=update;
+  if(personal)$('#personalEnabled').onchange=update;
+  form.test.onclick=()=>testAIConnection(aiSettingsForm(personal));
+  form.save.onclick=()=>saveAISettings(aiSettingsForm(personal));
+}
+$('#clearPersonalAI').onclick=()=>saveAISettings(aiSettingsForm(true),true);
 $("#saveLocalSettings").onclick=async()=>{try{const v=await api('/api/settings/local',{method:'POST',body:JSON.stringify({team_mode:$("#settingTeamMode").checked})});await load();$("#localSettingsHint").textContent=v.restart_required?'团队模式已保存，重启本地服务后生效':'设置已保存';toast('开关已保存'+(v.restart_required?'（团队模式需重启服务生效）':''))}catch(e){toast(e.message,true)}};
 $("#saveForumSettings").onclick=async()=>{try{if(state.config?.team_mode)throw new Error('团队模式请联系管理员绑定论坛账号');const username=$("#settingTalkUsername").value.trim();if(!username)throw new Error('请填写 Talk 用户名');await api('/api/settings/forum',{method:'POST',body:JSON.stringify({talk_username:username})});await load();toast('Talk 用户名已保存')}catch(e){toast(e.message,true)}};
 document.addEventListener('click',async e=>{
