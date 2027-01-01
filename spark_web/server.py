@@ -1388,6 +1388,9 @@ def _meeting_opinion_payload(topic_id: str, week: str, session: dict) -> dict:
         period_closed = review_calendar.closed_for(review_calendar.get(conn, review_calendar.EVENT + week), topic_id)
     items = meeting_agenda.opinion_items(info["items"])
     member = _meeting_opinion_identity(session)
+    own = next((r for r in items if r["username"] == member), {})
+    if own.get("origin_week") and own.get("decision"):
+        extra["carried_confirmation_required"] = True
     period = agenda_rounds.period_reviews(info, items)
     if suspended:
         pending = {r["username"] for r in items if r.get("decision")}
@@ -3487,13 +3490,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(200,_meeting_opinion_payload(topic_id,week,session))
                 return
             if path == "/api/meeting-items/opinions":
-                from . import review_references
                 data = self.body_json()
+                if not isinstance(data, dict):
+                    raise ValueError("请检查评审参数")
+                from . import review_references
                 references = review_references.patch(data, _committee_access(session))
+                if "confirm_carried" in data and (data["confirm_carried"] is not True or "decision" not in data):
+                    raise ValueError("请明确选择表态或仅更新留言")
                 topic_id, week = meeting_agenda.opinion_key(str(data.get("topic_id") or ""), str(data.get("week") or ""))
                 decision, note = meeting_agenda.validate_opinion(data.get("decision", ""), data.get("note", ""))
                 if (decision or data.get("budget")) and not _meeting_opinion_can_vote(session):
                     raise PermissionError("当前账号可留言，快速表态仅开放给有投票权的委员")
+                if "decision" not in data and any(data.get(key, "") != "" for key in
+                                                  ("review_scene", "budget", "budget_basis")):
+                    raise ValueError("仅修改留言时请勿同时更改评审事项或金额")
                 username = _meeting_opinion_identity(session)
                 # A ballot opened on Tuesday can be the first write after midnight.
                 # Refresh from the local cache only. Revalidate ownership inside the vote transaction.
@@ -3514,6 +3524,15 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         review_calendar.validate_target(conn, topic_id, _meeting_week(None), week, data, utcnow(),
                                                         member=username)
+                    # Old clients send the preselected vote even when only the note changed.
+                    # Inspect the effective ballot under the same write lock as the version guard.
+                    if "decision" in data:
+                        own = next((row for row in agenda_rounds.effective(conn, topic_id, week)
+                                    if row["username"] == username), {})
+                        carried = bool(own.get("origin_week") and own.get("decision"))
+                        if carried != (data.get("confirm_carried") is True):
+                            raise ReviewConflict("留言和表态均未保存。请保留输入，到工作台核对沿用票，"
+                                                 "仅补留言时请勿重新选择表态。")
                     if decision in meeting_agenda.LEGACY_BALLOTS and not any(
                             v["username"] == username and v["decision"] == decision
                             for v in agenda_rounds.effective(conn, topic_id, week)):
