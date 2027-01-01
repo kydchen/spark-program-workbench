@@ -30,7 +30,7 @@ DETACHED = (
     "committee_payment_followup", "meeting_demo", "review_publication",
     "meeting_integrity", "minutes_authority", "personal_ai", "committee_tasks_frontend",
     "live_meeting", "review_queue_identity",
-    "cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "pr2_contract", "review_cross_week", "review_format", "review_format_http", "review_clauses", "request_rehearsal", "review_topic_refresh",
+    "cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "history_drafts", "pr2_contract", "review_cross_week", "review_format", "review_format_http", "review_clauses", "request_rehearsal", "review_topic_refresh",
     "stage_consistency", "stage_consistency_ui",
     "grant_history", "funds_summary", "public_receipts", "funds_summary_ui", "history_coverage",
     "lifecycle_migration", "lifecycle_reviews", "lifecycle_replay", "project_lifecycle", "project_lifecycle_ui",
@@ -53,7 +53,7 @@ ARCHIVE_FIXTURES = frozenset({
 })
 
 
-_REPLAY = {"cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "pr2_contract", "review_cross_week", "review_format", "review_format_http", "review_clauses", "request_rehearsal", "mcp_review_focus", "review_thread", "review_focus",
+_REPLAY = {"history_drafts", "personal_ai", "cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "pr2_contract", "review_cross_week", "review_format", "review_format_http", "review_clauses", "request_rehearsal", "mcp_review_focus", "review_thread", "review_focus",
            "lifecycle_replay", "question_marks", "payment_advice", "stage_consistency",
            "reference_text", "review_references", "review_evidence", "evidence_increment",
            "increment_sources", "increment_journal", "increment_timeline", "increment_tasks", "increment_outcomes"}
