@@ -30,7 +30,7 @@ DETACHED = (
     "committee_payment_followup", "meeting_demo", "review_publication",
     "meeting_integrity", "minutes_authority", "personal_ai", "committee_tasks_frontend",
     "personal_ai_routing", "ai_connections", "ai_providers_ui", "ai_settings_permissions", "ai_transport",
-    "live_meeting", "review_queue_identity", "clarification_api", "decision_guard",
+    "live_meeting", "review_queue_identity", "clarification_api", "clarification_coverage", "deferred_funds", "decision_guard", "delivery_impact",
     "cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "history_drafts", "pr2_contract", "review_cross_week", "review_format", "review_format_http", "review_clauses", "request_rehearsal", "review_topic_refresh",
     "stage_consistency", "stage_consistency_ui",
     "grant_history", "funds_summary", "public_receipts", "funds_summary_ui", "history_coverage",
@@ -54,7 +54,8 @@ ARCHIVE_FIXTURES = frozenset({
 })
 
 
-_REPLAY = {"clarification_api", "ai_transport", "ai_connections", "ai_providers_ui", "history_drafts", "personal_ai", "cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "pr2_contract", "review_cross_week", "review_format", "review_format_http", "review_clauses", "request_rehearsal", "mcp_review_focus", "review_thread", "review_focus",
+_REPLAY = {"clarification_api", "clarification_coverage", "deferred_funds", "delivery_impact",
+           "ai_transport", "ai_connections", "ai_providers_ui", "history_drafts", "personal_ai", "cellcat_replay", "ballot_provenance", "week_material_baseline", "safe_material_refresh", "matters_replay", "matter_note_integration", "pr2_contract", "review_cross_week", "review_format", "review_format_http", "review_clauses", "request_rehearsal", "mcp_review_focus", "review_thread", "review_focus",
            "lifecycle_replay", "question_marks", "payment_advice", "stage_consistency",
            "reference_text", "review_references", "review_evidence", "evidence_increment",
            "increment_sources", "increment_journal", "increment_timeline", "increment_tasks", "increment_outcomes"}

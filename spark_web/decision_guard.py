@@ -4,7 +4,7 @@ import unicodedata
 from decimal import Decimal
 from collections import Counter
 
-from . import applicant_update, completion_prose, execution_echo, proposal_prose, reply_quality, resubmission
+from . import applicant_update, completion_prose, deferred_funds, execution_echo, proposal_prose, reply_quality, resubmission
 
 from .committee_writing import public_text
 from .execution_decisions import COMBINED, FUNDING, allowed, reply_options, valid_funding
@@ -86,53 +86,19 @@ def _reject(reason):
     raise ValueError("草稿待核对：" + reason + "，请核对本次决议后再试。")
 
 
-# A display state in a technical demo is not a transfer by the committee.
-# Mask only that noun phrase for the transfer check, never the whole sentence.
-_DEMO = re.compile(
-    r"\b(?:show|demonstrate|display)(?: us)? (?:an example of )?a completed payment "
-    r"(?:in|on|using) (?:the )?fiber\b|(?:展示|演示)(?:一笔|一次)?(?:已支付|支付成功|支付完成)的测试(?:交易|记录)")
-_COST_QUESTION = re.compile(
-    r"(?:(?:could|can|would) you |please )?(?:(?:explain |clarify )?why (?:(?:do )?you (?:still )?need "
-    r"(?:the |an )?(?:extra |additional )?#|(?:the |an )?(?:extra |additional )?# is (?:still )?(?:needed|required)"
-    r"|is (?:the |an )?(?:extra |additional )?# (?:still )?(?:needed|required))"
-    r"|(?:provide|share) (?:the )?(?:receipts|invoices|a breakdown) for (?:the |your )?#)"
-    r"(?: for (?:hosting(?: and infrastructure)?|infrastructure))?"
-    r"|(?:请)?(?:说明|解释)?(?:为何|为什么)(?:还|仍)?需要?(?:额外的?|追加的?)? *#"
-    r"|请(?:提供|补充) *# *的?(?:支出|费用)?(?:明细|凭据|发票)")
-
-
 def clarification_sources(row):
     if row.get("decision") != "待补充说明" or row.get("review_scene") not in ("milestone", "final"):
         return ""
-    fields = ("note", "follow_up", "checklist", "request_summary")
-    text = "\n".join(public_text(row.get(k) or "") for k in fields)
+    fields = ("note", "follow_up", "checklist")
+    summary = public_text(row.get("request_summary") or "")
+    # Some older summaries include other floors. Only the selected request
+    # can substantiate an amount not already present in the public minutes.
+    if re.search(r"(?m)^\s*#\d+\s", summary):
+        floor = str(row.get("request_floor") or "")
+        summary = "\n".join(line for line in summary.splitlines()
+                            if (prefix := re.match(r"\s*#(\d+)\s", line)) and prefix[1] == floor)
+    text = "\n".join([*(public_text(row.get(k) or "") for k in fields), summary])
     return unicodedata.normalize("NFKC", text).lower().translate(_MARKUP)
-
-
-def transfer_text(part, sources):
-    return _DEMO.sub("demo", part) if "fiber" in sources and "fiber" in part else part
-
-
-def _dollars(text):
-    for match in _MONEY.finditer(text):
-        prefix, number, unit = match.groups()
-        if prefix and not unit and re.match(r"[a-z0-9万亿]", text[match.end(2):match.end(2) + 1]):
-            continue
-        if unit in ("usd", "美元", "美金") or (prefix and not unit):
-            yield match, Decimal(number.replace(",", ""))
-
-
-def _cost_question(part, sources):
-    # A question mark alone cannot authorize an amount. Match the whole
-    # question, including the unit, against a value in the public record.
-    amounts = list(_dollars(part))
-    if len(amounts) != 1:
-        return False
-    match, value = amounts[0]
-    wording = part.replace(match[0].strip(), "#", 1).rstrip("?. ")
-    wording = re.sub(r"^\d+[.)、] *", "", wording)
-    return (bool(_COST_QUESTION.fullmatch(wording))
-            and any(value == quoted for _, quoted in _dollars(sources)))
 
 
 def _amounts(part, budget):
@@ -176,6 +142,8 @@ def validate_body(text, resolution):
     budget = (unicodedata.normalize("NFKC", resolution.get("budget") or "").strip()
               if decision in FUNDING or scene and options.get("funding_action") == "approve" else "")
     sources = clarification_sources(resolution)
+    if expected.get("funding") == "defer":
+        text, _ = deferred_funds.check(text.translate(_MARKUP), sources)
     body = unicodedata.normalize("NFKC", text).lower().translate(_MARKUP)
     if decision == "部分通过并结项":
         completion_prose.validate_timing(body)
@@ -183,7 +151,7 @@ def validate_body(text, resolution):
         part = " ".join(raw.split())
         if not part:
             continue
-        if _TRANSFER.search(transfer_text(part, sources)):
+        if _TRANSFER.search(part):
             _reject("批准拨款不代表已经支付或约定了付款时间")
         if _FINAL.search(part) and options.get("reminder_level") != "final":
             _reject("未确认发送最终通知")
@@ -206,7 +174,7 @@ def validate_body(text, resolution):
             if (not closed or options.get("closure_scope") != scope
                     or re.search(r"(?:未|不|不会|not |never )$", part[max(0, claim.start()-7):claim.start()])):
                 _reject("终止对象与本次决议不符")
-        if not application and not (sources and _cost_question(part, sources)):
+        if not application:
             _amounts(part.replace("per cent", "percent"), budget)
         for pattern in (_PREFIX, _SUFFIX):
             for claim in pattern.finditer(part):

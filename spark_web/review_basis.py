@@ -17,7 +17,7 @@ from .resubmission import check_sentences as _check_sentences
 
 
 _PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)*")
-_SOURCE_BREAK = re.compile(r"\n[ \t]*\n|\n(?=[ \t]*(?:[-*]\s|\d+[.)、]\s*|#{1,6}\s))")
+_SOURCE_BREAK = re.compile(r"\n[ \t]*\n|\n(?=[ \t]*(?:[-*]\s|#{1,6}\s)|" + clarification.NUMBER + ")")
 _MARKER = re.compile(r"\[\[[ \t]*(?:/[ \t]*basis|basis(?:[ \t]*[:：]([^\[\]\r\n]*))?)[ \t]*\]\]", re.I)
 _MARKER_RUN = re.compile(_MARKER.pattern + r"(?:[ \t]*" + _MARKER.pattern + r")*", re.I)
 _SETTLEMENT_FUNDS = "结项资金核对"
@@ -133,8 +133,11 @@ def generation_sources(plan, analysis=""):
 
     def add_parts(prefix, label, text):
         parts = [part.strip() for part in _SOURCE_BREAK.split(str(text or "")) if part.strip()]
-        # The final entry retains the tail when someone supplies lengthy notes.
-        if len(parts) > 16:
+        if context.get("clarification_body") and prefix == "T":
+            parts = [part.strip() for raw in parts for part in re.split(r"(?<=[。！？.!?；;])\n", raw)
+                     if part.strip()]
+        # Never fold multiple independently checked requests into one source ID.
+        if len(parts) > 16 and not (context.get("clarification_body") and prefix in ("N", "T")):
             parts[15:] = ["\n\n".join(parts[15:])]
         for number, part in enumerate(parts, 1):
             add(f"{prefix}{number}", label, part)

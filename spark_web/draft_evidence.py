@@ -6,7 +6,7 @@ import hashlib
 import re
 import unicodedata
 
-from . import decision_guard, execution_funds, funding_evidence, payment_edits, settlement
+from . import decision_guard, deferred_funds, execution_funds, funding_evidence, payment_edits, settlement
 from .meeting_agenda import OPINION_GROUP
 
 _REVIEW = "待人工核对"
@@ -16,9 +16,6 @@ _BREAK = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)*")
 _AUTHORITY = re.compile(r"N\d+|C\d+(?:P\d+)?|[VT]\d+")
 _HISTORY = re.compile(r"(?:原申请|申请额|原预算|申请人(?:申请|提出)|此前申请|"
                       r"\b(?:original (?:request|budget)|requested (?:amount|budget)|you requested)\b)", re.I)
-_MONEY = re.compile(r"(?:(US\$|USD[ITC]?|CKB|\$)\s*)?([+-]?\d+(?:,\d{3})*(?:\.\d+)?)"
-                    r"\s*(美元|美金|USDT|USDI|USDC|USD|CKB|\$|%|percent\b)?", re.I)
-_UNITS = {"美元": "USD", "美金": "USD", "$": "USD", "US$": "USD", "PERCENT": "%"}
 _NEGATION = re.compile(r"\b(?:is|are|was|were|has|have|did|does|do) (not) |(未|没有)(?=提供|完成|提交|通过|验证|列明)")
 _TRANSFER = re.compile(r"(?:已经?|现已)(?:全额|实际|成功|向你|向您|将款项)?(?:支付|转账|到账|拨付|转入|打款|发放)"
                        r"|\b(?:we|committee) (?:have |has |already |just |successfully )*(?:sent|transferred|paid|disbursed)"
@@ -49,20 +46,14 @@ def _plain(text):
 
 
 def _amounts(text):
-    for match in _MONEY.finditer(_plain(text)):
-        prefix, number, unit = match.groups()
-        if not (prefix or unit):
-            continue
-        units = {_UNITS.get(token.upper(), token.upper()) for token in (prefix, unit) if token}
-        if len(units) != 1:
-            raise ValueError("草稿待核对，金额币种或比例互相矛盾")
-        yield Decimal(number.replace(",", "")), units.pop()
+    for _, value in deferred_funds.amounts(_plain(text)):
+        yield value
 
 
-def _check_paragraph(text, choice, budget, sources, ids, clarification):
+def _check_paragraph(text, choice, budget, sources, ids):
     """Numbers in a proposal or comment never authorize a committee payment."""
     normalized = _plain(text)
-    if _TRANSFER.search(decision_guard.transfer_text(normalized, clarification)):
+    if _TRANSFER.search(normalized):
         raise ValueError("草稿待核对，付款或交易声明须对应已核对的付款凭证")
     if choice in decision_guard._APPLICATION:
         expected = decision_guard._APPLICATION[choice]
@@ -250,7 +241,12 @@ def check_evidence(plan, content, sources):
             if not part:
                 continue
             ids = [k for k in paragraphs.get(part, []) if k in sources]
-            ambiguous_amount |= _check_paragraph(part, choice, budget, sources, ids, clarification)
+            checked = part
+            if clarification or resolution.get("funding_action") == "defer":
+                checked, cautions = deferred_funds.check(part.translate(decision_guard._MARKUP), clarification)
+                for reason in cautions:
+                    add(f"资金措辞 · 第 {index} 段", _REVIEW, reason, ids)
+            ambiguous_amount |= _check_paragraph(checked, choice, budget, sources, ids)
             if part in boilerplate or context.get("kind") == "report" and (
                     part.startswith("# ") or re.fullmatch(r"## \d+\..+", part)):
                 continue

@@ -226,6 +226,10 @@ def view(conn, topic, week, info, execution, actor, liaison, now, *, voter):
                    merge_targets=[] if primary else linked, merged_reviews=merged,
                    hint="已记录对应回复，仅供查阅" if handled else "" if digest else "原材料暂不可核实，请检查楼层",
                    items=opinions)
+        if (not primary and not row["hint"] and row["kind"] in ("milestone", "final")
+                and f"{row['floor']}/payment" in rows
+                and any(r["decision"] and r["needs_review"] for r in opinions)):
+            row["hint"] = "请对照原文版本，核对同楼交付内容与金额用途，再分别确认交付和拨款意见"
         row["history"].extend(_history(conn, topic, key, saved))
         for source, entry in state["subjects"].items():
             if entry.get("merged_into") == key:

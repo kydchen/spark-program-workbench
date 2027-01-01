@@ -83,7 +83,7 @@ class BallotProvenance(unittest.TestCase):
         self.sync(NEXT, 23)
         self.pending(VOTERS)
         for i, voter in enumerate(VOTERS):
-            self.submit(voter, "本人已复核", decision="拒绝")
+            self.submit(voter, "本人已复核", decision="拒绝", confirm_carried=True)
             self.pending(VOTERS[i+1:])
         self.assertEqual(self.view(week=FIRST)["items"], prior)
         self.assertFalse(self.f.store.query("SELECT * FROM sync_jobs"))
@@ -95,11 +95,52 @@ class BallotProvenance(unittest.TestCase):
         self.assertEqual(self.resolutions(), [])
         self.sync(NEXT, 22)
         self.assertEqual(self.resolutions(), [])
-        self.submit(cell.ZZ, "材料不全", decision="拒绝")
+        self.submit(cell.ZZ, "材料不全", decision="拒绝", confirm_carried=True)
         self.assertEqual(self.resolutions(), [])
-        self.submit(cell.HANS, "目标不清晰", decision="拒绝")
+        self.submit(cell.HANS, "目标不清晰", decision="拒绝", confirm_carried=True)
         self.assertEqual(self.resolutions(), ["拒绝"])
         self.assertEqual(self.view(week=FIRST)["items"], prior)
+
+    def test_panel_preselection_is_not_explicit_confirmation(self):
+        prior = self.carried(22)
+        self.assertNotIn("carried_confirmation_required", self.view(cell.HOST))
+        for actor in VOTERS:
+            opened = self.view(actor)
+            self.assertIs(opened["carried_confirmation_required"], True)
+            own, = [r for r in opened["items"] if r["username"] == actor]
+            # review-extension dd2854e, panel.js openProject() sends the selected
+            # choice with the note, even when the member never touched a ballot.
+            panel = dict(week=NEXT, topic_id=cell.TOPIC, number=opened["number"],
+                         decision=own["decision"], note="只补留言", material=opened["material"])
+            for choice in (own["decision"], "通过", ""):
+                result = self.f.call(actor, cell.OPINIONS, dict(panel, decision=choice), 409)
+                self.assertIn("均未保存", result["error"])
+            self.assertEqual(self.view(actor)["items"], opened["items"])
+        self.assertEqual(self.resolutions(), [])
+        self.assertEqual(self.view(week=FIRST)["items"], prior)
+        self.assertFalse(self.f.store.query("SELECT * FROM sync_jobs"))
+
+    def test_confirmation_is_bound_to_the_members_current_carried_ballot(self):
+        self.carried(23)
+        actor = cell.HANS
+        opened = self.view(actor)
+        for flag in (1, "true", None, False):
+            self.submit(actor, "留言", decision="拒绝", confirm_carried=flag, code=400)
+        for extra in (dict(confirm_carried=True), dict(budget="40%"), dict(budget=0),
+                      dict(budget_basis="total"), dict(review_scene="milestone")):
+            self.submit(actor, "不能混入表态", code=400, **extra)
+        self.submit(cell.HOST, "联络员不能投票", decision="通过", confirm_carried=True, code=403)
+        self.submit(cell.ZZ, "他人的版本", decision="通过", confirm_carried=True, opened=opened, code=409)
+        self.assertEqual(self.view(actor)["items"], opened["items"])
+        self.submit(actor, "新留言")
+        self.submit(actor, "旧页", decision="拒绝", confirm_carried=True, opened=opened, code=409)
+        self.pending(VOTERS)
+        result = self.submit(actor, "本人已核对更改", decision="通过", confirm_carried=True)
+        self.assertFalse(result.get("carried_confirmation_required"))
+        self.pending([cell.ZZ, cell.YIXIU])
+        self.submit(actor, "已无沿用票", decision="拒绝", confirm_carried=True, code=409)
+        self.assertEqual(self.view(actor)["items"], result["items"])
+        self.assertEqual(self.resolutions(), [])
 
     def test_repeated_comments_across_another_week_preserve_original_time(self):
         prior = self.carried(23)
@@ -132,7 +173,7 @@ class BallotProvenance(unittest.TestCase):
 
     def test_explicit_withdrawal_is_not_a_note_or_reconfirmation(self):
         self.carried(23)
-        withdrawn = self.submit(cell.ZZ, "暂不表态", decision="")
+        withdrawn = self.submit(cell.ZZ, "暂不表态", decision="", confirm_carried=True)
         own, = [r for r in withdrawn["items"] if r["username"] == cell.ZZ]
         self.assertFalse(own.get("origin_week"))
         self.assertEqual(own["decision"], "")

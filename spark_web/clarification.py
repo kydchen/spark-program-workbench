@@ -4,8 +4,9 @@ The program owns the status. Ask the writer for observations, questions and
 offers, never a second review notice. Preserve the source of each paragraph.
 """
 import re
+import unicodedata
 
-from . import draft_templates, reply_quality
+from . import draft_templates, reply_brief, reply_quality
 from .committee_writing import public_text
 
 
@@ -16,7 +17,71 @@ def applies(situation, writing, language):
             and (situation.get("reply_options") or {}).get("review_scene") in ("milestone", "final"))
 
 
-_NUMBER = re.compile(r"^[ \t]*(\d+)[.)、](?!\d)[ \t]*")
+# The evidence splitter and the output checker must agree about where an item
+# begins. Keep original offsets/text, including full-width punctuation.
+NUMBER = r"[ \t　]*(?:[(（]\d{1,3}[)）]|\d{1,3}(?:[.．](?!\d)|[)）、]))[ \t　]*"
+_NUMBER = re.compile("^" + NUMBER)
+_NEXT = re.compile(r"\n(?=" + NUMBER + ")")
+
+
+def _ordinal(marker):
+    return int(re.search(r"\d+", marker[0])[0])
+
+
+def _identity(text):
+    value = unicodedata.normalize("NFKC", _NUMBER.sub("", text, count=1)).casefold()
+    return " ".join(value.split()).rstrip("。.!！")
+
+
+def _follow_kind(text):
+    """Only require a public request to the applicant. Never promote internal work."""
+    text = _NUMBER.sub("", text, count=1)
+    if re.match(r"(?:委员会|我们|联络员|我方|(?:the committee|we)\b)", text, re.I) and not re.search(
+            r"(?:请|要求)(?:申请人|作者|团队)|\b(?:ask|require) (?:you|the applicant) to\b", text, re.I):
+        return "assistance" if _OFFER.search(text) else "arrangement"
+    kind = reply_brief._classify(text, "T")
+    # The general briefing assumes unclassified T records are requests. Don't
+    # make free text an extra mandatory paragraph on that assumption.
+    if kind == "requirement" and not re.search(
+            r"请|要求|(?:须|需要|必须)|补交|补充|提供|提交|说明|演示|修复|上传|附上|"
+            r"\b(?:please|must|need to|could you|would you|submit|share|provide|attach|explain|show)\b",
+            text, re.I):
+        return "unclear"
+    return kind
+
+
+def _numbered_plan(context, sources):
+    keys = []
+    for key, source in sources.items():
+        if key.startswith("N") and (marker := _NUMBER.match(source["text"])):
+            if _ordinal(marker) != len(keys) + 1:
+                return None
+            keys.append(key)
+    if len(keys) < 2:
+        return None
+    known = {_identity(sources[k]["text"]) for k in keys}
+    brief, warnings, requests = [], [], []
+    for key, source in sources.items():
+        if key[0] not in "NVT":
+            continue
+        text = source["text"]
+        kind = "observation" if key.startswith("V") else "minute"
+        if key.startswith("T"):
+            kind = _follow_kind(text)
+            if kind == "requirement":
+                identity = _identity(text)
+                if identity in known:
+                    kind = "minute"
+                else:
+                    known.add(identity)
+                    keys.append(key)
+                    requests.append(f"{len(keys)}. {_NUMBER.sub('', text, count=1)}")
+            elif kind == "unclear":
+                warnings.append(f"{key} 的对外要求不明确，请核对原文。")
+        brief.append(dict(source=key, text=text, kind=kind))
+    context["minute_items"] = keys
+    context["reply_brief"] = dict(items=brief, warnings=warnings)
+    return "\n".join(requests)
 
 
 def prepare(plan, custom):
@@ -43,17 +108,11 @@ def prepare(plan, custom):
 
     # Reuse the source keys shown in the review queue. Never infer a new acceptance condition.
     from .review_basis import generation_sources
-    sources = generation_sources(plan)
-    items = [(key, match[1]) for key, source in sources.items()
-             if key.startswith("N") and (match := _NUMBER.match(source["text"]))]
+    requests = _numbered_plan(context, generation_sources(plan))
     layout = "自然分段。"
-    # A capped source may contain a second item. Never request a truncated list.
-    numbered = len(items) >= 2 and all(number == str(i) for i, (_, number) in enumerate(items, 1))
-    if numbered and not any(re.search(r"\n[ \t]*\d+[.)、](?!\d)", sources[k]["text"]) for k, _ in items):
-        context["minute_items"] = [key for key, _ in items]
-        context["reply_brief"] = {"items": [
-            dict(source=k, text=v["text"], kind="minute") for k, v in sources.items() if k[0] in "NVT"]}
-        layout = f"按原顺序保留 {len(items)} 项，每项单独一段，用原编号。不要另加段落。"
+    if requests is not None:
+        layout = f"按原顺序保留 {len(context['minute_items'])} 项，每项单独一段，连续编号。不要另加段落。"
+        follow = requests
     return "\n\n".join(filter(None, [
         "代表委员会直接和申请人对话。用" + ("中文" if zh else "英文") +
         "把以下公开意见写成自然、简明的回复。只输出正文，无需称呼、致谢、评审状态、署名或内部标记。" + layout,
@@ -128,31 +187,58 @@ _OFFER = re.compile(
     r"|(?:委员会|我们)也?(?:可以|可|愿意|将|会)(?:帮|提供|协助|联系|安排|协调|分享|转发)", re.I)
 
 
+# Use distinct subjects to detect swapped requests even if the paragraph count
+# and numbering match. A subject match alone never proves semantic equivalence.
+_SUBJECTS = (
+    r"源码|源代码|开源|模板|\b(?:source code|templates?|repositories|repository|repos?)\b",
+    r"节点|通道|\b(?:nodes?|channels?)\b",
+    r"费用|支出|经费|资金|预算|凭据|收据|发票|\b(?:costs?|expenses?|funds?|funding|budget|receipts?|invoices?|hosting)\b",
+    r"录屏|演示|视频|\b(?:demos?|demonstrations?|videos?|recordings?|screencasts?|walkthroughs?)\b",
+    r"铸造|播放|解码|\b(?:minting|mint|decode[rs]?|playback)\b",
+    r"试听|听完|听众|评分|参与人数|\b(?:listeners?|listening|listen|ratings?|participants?)\b",
+    r"报告|\b(?:the|a|your|final|project|completion|closing) reports?\b",
+    r"日志|\blogs?\b",
+    r"截图|\bscreenshots?\b",
+)
+
+
+def _subjects(text):
+    return {i for i, pattern in enumerate(_SUBJECTS) if re.search(pattern, text, re.I)}
+
+
 def _ordered(blocks, context, sources):
     keys = context["minute_items"]
     warnings = context["reply_brief"].setdefault("warnings", [])
     lines = [(piece, ids) for text, ids, _ in blocks
-             for piece in re.split(r"\n(?=[ \t]*\d+[.)、](?!\d))", text) if piece.strip()]
+             for piece in _NEXT.split(text) if piece.strip()]
     if len(lines) != len(keys):
-        raise CoverageError(f"本轮纪要有 {len(keys)} 项，回复有 {len(lines)} 段。请按原顺序逐项核对后再起草。")
+        extra = "（含独立后续要求）" if any(k.startswith("T") for k in keys) else ""
+        raise CoverageError(f"本轮纪要有 {len(keys)} 项{extra}，回复有 {len(lines)} 段。请按原顺序逐项核对后再起草。")
     result, seen = [], set()
+    topics = {key: _subjects(sources[key]["text"]) for key in keys}
     for n, (key, (line, ids)) in enumerate(zip(keys, lines), 1):
         marker = _NUMBER.match(line)
         text = line[marker.end():].strip() if marker else line.strip()
-        normalized = " ".join(text.casefold().split())
-        if (not text or normalized in seen or marker and marker[1] != str(n)
+        normalized = _identity(text)
+        if (not normalized or normalized in seen or marker and _ordinal(marker) != n
                 or ids and set(ids) != {key}):
             raise CoverageError(f"第 {n} 项缺失、重复或对应依据有误，请核对本轮纪要。")
-        sources[key]["label"] = "本轮决议备注 · 按序对照"
+        label = sources[key]["label"]
+        sources[key]["label"] = label + " · 按序对照"
         original = sources[key]["text"]
         if _OFFER.search(text) and not _OFFER.search(original):
             raise CoverageError(f"第 {n} 项含有纪要未确认的委员会承诺，请核对。")
+        present = _subjects(text)
+        if topics[key] and topics[key].isdisjoint(present):
+            if any(present & topics[k] for k in keys if k != key):
+                raise CoverageError(f"第 {n} 项与其他事项内容重合，请核对{label} {key} 是否遗漏或顺序有误。")
+            warnings.append(f"第 {n} 项未能核对到原文所述主题，请人工核对。")
         # A missing name can be a natural translation. Do not reject the draft for it.
         if re.search(r"[\u4e00-\u9fff]", original):
             names = re.findall(r"(?<![a-zA-Z])[A-Z][a-zA-Z0-9-]{2,}", original)
             if any(name.lower() not in normalized for name in names):
                 warnings.append(f"第 {n} 项有名称未按原文出现，请对照原意核稿。")
-                sources[key]["label"] = "本轮决议备注 · 请核对名称和原意"
+                sources[key]["label"] = label + " · 请核对名称和原意"
         seen.add(normalized)
         result.append((f"{n}. {text}", [key], ""))
     return result
@@ -162,6 +248,15 @@ def shape(blocks, context, sources):
     """Normalize untagged older output too. Carry citations when moving a paragraph."""
     if context.get("minute_items"):
         blocks = _ordered(blocks, context, sources)
+    elif brief := context.get("reply_brief"):
+        # Free prose may combine requests. Flag missing subjects for the reviewer
+        # without inventing a paragraph mapping or forcing a numbered checklist.
+        present = _subjects("\n".join(text for text, _, _ in blocks))
+        for key, source in sources.items():
+            if key.startswith("T") and _follow_kind(source["text"]) == "requirement":
+                expected = _subjects(source["text"])
+                if expected and expected.isdisjoint(present):
+                    brief.setdefault("warnings", []).append(f"请核对正文是否遗漏了后续要求 {key}。")
     if context.get("minute_items") or blocks and all(not ids and not special and not _TAG.match(raw) for raw, ids, special in blocks):
         # Plain prose is already in the writer's order. The formatter below
         # is for legacy tagged replies and explicit source markers.
