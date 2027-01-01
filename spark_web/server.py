@@ -409,24 +409,19 @@ def _render_draft(plan):
         content = plan["fixed_body"]
     else:
         prompt = plan["stages"][0]["prompt"]
-        if not approval:
-            if plan["draft_context"].get("clarification_body"):
-                # This prompt already has a complete, ordered source list. The decision
-                # is rendered separately and must never become the model's opening line.
-                prompt += ("\n\n用空行分段，每段末另起一行写 [[basis:编号1,编号2]]，只写该段实际使用的依据编号。"
-                           "例如某段只依据第一条核验记录时用 [[basis:V1]]。不要输出其他内容。")
-            else:
-                # The evidence panel keeps D, the prose writer gets only supporting sources.
-                controlled = plan["draft_context"].get("proposal_outcome")
-                prompt = review_basis.annotate_prompt(prompt, {k: v for k, v in sources.items()
-                                                               if not (controlled and k == "D")})
+        if not approval and not plan["draft_context"].get("clarification_body"):
+            controlled = plan["draft_context"].get("proposal_outcome")
+            prompt = review_basis.annotate_prompt(prompt, {k: v for k, v in sources.items()
+                                                          if not (controlled and k == "D")})
         if plan.get("check_supplement"):
             plan["check_supplement"](prompt)
+        plan["_draft_stage"] = "provider"
         content, error = _call_ai("reply_draft", provider, api_key, prompt, plan["model"], timeout=timeout)
         if error:
             raise RuntimeError(error)
         if (not content or not content.strip()) and not plan.get("proposal_rejection"):
             raise RuntimeError("AI 返回空草稿")
+    plan["_draft_stage"] = "validation"
     if not approval:
         content = business_records.take_minutes(plan, content or "")
     if not plan.get("interim_text"):
@@ -3826,6 +3821,7 @@ class Handler(BaseHTTPRequestHandler):
                 standalone = meeting_drafts.standalone_request(data)
                 data.pop("minutes_batch", None)
                 data.pop("minutes_phase", None)
+                plan = {}
                 forum_username = session.get("forum_username")
                 try:
                     if data.get("weekly_pre_review") or data.get("pre_review_decision_id"):
@@ -3896,6 +3892,7 @@ class Handler(BaseHTTPRequestHandler):
 
                     _check_legacy_invitation(plan, week)
                     prompt, content = _render_draft(plan)
+                    plan["_draft_stage"] = "recheck"
                     _check_legacy_invitation(plan, week)
                     if evidence is not None and evidence != _opinion_source(topic_id, week).version():
                         raise ReviewConflict("生成期间正式纪要已变化，请先重新核对本轮结论")
@@ -3922,10 +3919,12 @@ class Handler(BaseHTTPRequestHandler):
                         self.json(200, {"content": content, "prompt": prompt, "replacement": replacement,
                                         "topic_id": topic_id, "draft_context": plan["draft_context"]})
                         return
+                    plan["_draft_stage"] = "save"
                     draft_id = _cache_review_draft(plan, content, week=week, target=target,
                                                    minutes_guard=guard, manual_new=manual_destination)
                     if not draft_id:
                         raise RuntimeError("草稿未进入审阅队列")
+                    plan["_draft_stage"] = "receipt"
                     STORE.audit(session["username"], "ai_draft_generated", str(data.get("topic_url") or ""),
                                 audit_details(draft_id=draft_id))
                     self.json(200, {"content": content, "prompt": prompt,
@@ -3948,11 +3947,14 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 except Exception as exc:
                     if data.get("meeting_id"):
+                        # Only server-selected identifiers and a failure category go to runtime logs.
+                        status = {"stage": plan.get("_draft_stage", "prepare"), "error_type": type(exc).__name__,
+                                  "topic_id": plan.get("topic_id"), "resolution_index": plan.get("resolution_index")}
+                        print("spark_draft_failure " + json.dumps(status), flush=True)
                         STORE.audit(session["username"], "ai_draft_failed", str(data.get("topic_url") or ""),
-                                    {"meeting_id": str(data.get("meeting_id") or ""),
+                                    {**status, "meeting_id": str(data["meeting_id"]),
                                      "resolution_index": data.get("resolution_index"),
-                                     "template": str(data.get("template") or ""),
-                                     "error_type": type(exc).__name__})
+                                     "template": str(data.get("template") or "")})
                     raise
             if path == "/api/ai/translate":
                 data = self.body_json()
