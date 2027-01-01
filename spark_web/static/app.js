@@ -2659,7 +2659,7 @@ function showDraftContext(context){
 }
 function appendReplyBrief(container,brief){
   if(!brief)return;
-  const labels={observation:'观察或核验',requirement:'已确认的请求',suggestion:'可选建议',assistance:'可提供的协助',
+  const labels={minute:'本轮原文',observation:'观察或核验',requirement:'已确认的请求',suggestion:'可选建议',assistance:'可提供的协助',
     arrangement:'委员会安排',reason:'评审理由',unclear:'性质待核对'};
   const panel=document.createElement('details'),summary=document.createElement('summary');
   panel.className='liaison-style reply-brief';
