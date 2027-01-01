@@ -146,7 +146,8 @@ if os.getenv("SPARK_CHAIN_ARCHIVE") and (Path(os.environ["SPARK_CHAIN_ARCHIVE"])
             db = sqlite3.connect(":memory:")
             self.addCleanup(db.close)
             store.init(db)
-            at = "2026-12-30T23:59:59Z"
+            # Live archives can contain updates after the original rehearsal date.
+            at = max(row["captured_at"] for row in reader.manifest())
             for key in ("11308", "10644", "10562", "11421"):
                 topic = source_talk.collect(reader.fetch, key)
                 store.capture(db, topic, at)
